@@ -1,7 +1,9 @@
 package lettermint_test
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -159,7 +161,8 @@ func TestSender_SendTransactional(t *testing.T) {
 		is.True(t, strings.Contains(html, `href="http://localhost:1234"`), "baseURL keyword was not replaced")
 	})
 
-	// A caller cannot set the always-included keywords, so a keyword of the same name is overwritten.
+	// The always-included keywords cannot be set in the options, so a keyword of the same name is
+	// overwritten.
 	t.Run("overrides a given keyword with the same name as an always-included one", func(t *testing.T) {
 		sender, rec := newSender(t, nil)
 
@@ -203,7 +206,7 @@ func TestSender_SendTransactional(t *testing.T) {
 	})
 
 	// Nothing an address can be made to say from outside produces any of these, so each one is a
-	// mistake in the code that called, and panics rather than failing the send.
+	// mistake in the options given, and panics rather than failing the send.
 	panics := []struct {
 		name     string
 		adjust   func(opts *email.SendOptions)
@@ -301,15 +304,77 @@ func TestSender_SendTransactional(t *testing.T) {
 		is.Equal(t, 1, rec.requests())
 	})
 
-	// The email was accepted, so failing the send now would have the job queue send it again.
-	t.Run("returns no error on 202 with a body that is not JSON", func(t *testing.T) {
-		sender, _ := newSender(t, func(w http.ResponseWriter, r *http.Request) {
-			w.WriteHeader(http.StatusAccepted)
-			_, _ = w.Write([]byte("Accepted"))
+	// Lettermint has accepted the email, so the send succeeded, message ID or not.
+	accepts := []struct {
+		name string
+		body string
+	}{
+		{name: "returns no error on 202 with a body that is not JSON", body: "Accepted"},
+		{name: "returns no error on 202 with a JSON body without a message ID", body: `{"status":"pending"}`},
+	}
+
+	for _, test := range accepts {
+		t.Run(test.name, func(t *testing.T) {
+			sr := oteltest.NewSpanRecorder(t)
+
+			sender, _ := newSender(t, func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusAccepted)
+				_, _ = w.Write([]byte(test.body))
+			})
+
+			err := sender.SendTransactional(t.Context(), newSendOptions())
+			is.NotError(t, err)
+
+			span := findSpan(t, sr.Ended(), "lettermint.send")
+			is.True(t, !oteltest.HasAttributeKey(span.Attributes(), "lettermint.message_id"), "has lettermint.message_id")
+			is.True(t, span.Status().Code != codes.Error, "span status is error")
+		})
+	}
+
+	// Following a redirect would turn the POST into a GET without the email, and hand the token to
+	// whatever host the redirect names.
+	t.Run("returns error on a redirect, without following it", func(t *testing.T) {
+		target, targetRec := newServer(t, nil)
+
+		sender, rec := newSender(t, func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, target, http.StatusFound)
+		})
+
+		err := sender.SendTransactional(t.Context(), newSendOptions())
+		is.True(t, err != nil, "send did not fail")
+		is.Equal(t, "error sending email, got http status code 302", err.Error())
+		is.Equal(t, 1, rec.requests())
+		is.Equal(t, 0, targetRec.requests())
+	})
+
+	t.Run("sends to Lettermint's send endpoint by default", func(t *testing.T) {
+		sr := oteltest.NewSpanRecorder(t)
+
+		sender := lettermint.NewSender(lettermint.NewSenderOptions{Emails: os.DirFS("../emails")})
+
+		// The context is cancelled before the request is made, so nothing reaches Lettermint.
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+
+		err := sender.SendTransactional(ctx, newSendOptions())
+		is.True(t, errors.Is(err, context.Canceled), "send did not fail with the cancelled context")
+
+		span := findSpan(t, sr.Ended(), "lettermint.send")
+		is.True(t, oteltest.HasAttribute(span.Attributes(), semconv.URLFull("https://api.lettermint.co/v1/send")), "wrong url.full")
+		is.Equal(t, codes.Error, span.Status().Code)
+	})
+
+	t.Run("trims a trailing slash from the endpoint URL", func(t *testing.T) {
+		endpointURL, rec := newServer(t, nil)
+
+		sender := lettermint.NewSender(lettermint.NewSenderOptions{
+			Emails:      os.DirFS("../emails"),
+			EndpointURL: endpointURL + "/",
 		})
 
 		err := sender.SendTransactional(t.Context(), newSendOptions())
 		is.NotError(t, err)
+		is.Equal(t, "/v1/send", rec.get().path)
 	})
 
 	// The bodies are the ones Lettermint really answers with, where it has been seen to.
@@ -373,11 +438,53 @@ func TestSender_SendTransactional(t *testing.T) {
 			body:     `{"status":"down"}`,
 			expected: `error sending email, got http status code 503`,
 		},
+		{
+			name:     "returns error with the code from an error object and the message beside it",
+			status:   http.StatusUnprocessableEntity,
+			body:     `{"error":{"code":"VALIDATION_ERROR"},"message":"The given data was invalid."}`,
+			expected: `error sending email, got http status code 422, error code VALIDATION_ERROR: The given data was invalid.`,
+		},
+		{
+			name:     "returns error with the message from an error object whose code is not a string",
+			status:   http.StatusUnprocessableEntity,
+			body:     `{"error":{"code":422,"message":"Invalid route provided."}}`,
+			expected: `error sending email, got http status code 422: Invalid route provided.`,
+		},
+		{
+			name:     "returns error with the code from an error object whose message is not a string",
+			status:   http.StatusUnprocessableEntity,
+			body:     `{"error":{"code":"VALIDATION_ERROR","message":["a","b"]}}`,
+			expected: `error sending email, got http status code 422, error code VALIDATION_ERROR`,
+		},
+		{
+			name:     "returns error with the code from an error object beside a message that is not a string",
+			status:   http.StatusUnprocessableEntity,
+			body:     `{"error":{"code":"VALIDATION_ERROR"},"message":["a"]}`,
+			expected: `error sending email, got http status code 422, error code VALIDATION_ERROR`,
+		},
+		{
+			name:     "returns error with the first field error from a validation error without a message",
+			status:   http.StatusUnprocessableEntity,
+			body:     `{"errors":{"to.0":["The to.0 field must be a valid email address."],"from":["The from field is required."]}}`,
+			expected: `error sending email, got http status code 422: The from field is required.`,
+		},
+		{
+			name:     "returns error with the message from an error string that is not a code",
+			status:   http.StatusUnauthorized,
+			body:     `{"error":"Unauthenticated."}`,
+			expected: `error sending email, got http status code 401: Unauthenticated.`,
+		},
+		{
+			name:     "returns error on a 400 without a body",
+			status:   http.StatusBadRequest,
+			body:     ``,
+			expected: `error sending email, got http status code 400`,
+		},
 	}
 
 	for _, test := range errorResponses {
 		t.Run(test.name, func(t *testing.T) {
-			sender, _ := newSender(t, func(w http.ResponseWriter, r *http.Request) {
+			sender, rec := newSender(t, func(w http.ResponseWriter, r *http.Request) {
 				w.WriteHeader(test.status)
 				_, _ = w.Write([]byte(test.body))
 			})
@@ -385,13 +492,16 @@ func TestSender_SendTransactional(t *testing.T) {
 			err := sender.SendTransactional(t.Context(), newSendOptions())
 			is.True(t, err != nil, "send did not fail")
 			is.Equal(t, test.expected, err.Error())
+
+			// A failed send is not retried.
+			is.Equal(t, 1, rec.requests())
 		})
 	}
 
 	t.Run("records a span with the email, the HTTP request, and the message ID", func(t *testing.T) {
 		sr := oteltest.NewSpanRecorder(t)
 
-		sender, _ := newSender(t, accepted)
+		sender, rec := newSender(t, accepted)
 
 		err := sender.SendTransactional(t.Context(), newSendOptions())
 		is.NotError(t, err)
@@ -404,7 +514,7 @@ func TestSender_SendTransactional(t *testing.T) {
 		is.True(t, oteltest.HasAttribute(attrs, attribute.String("email.type", "transactional")), "no email.type")
 		is.True(t, oteltest.HasAttribute(attrs, attribute.String("email.template", "generic")), "no email.template")
 		is.True(t, oteltest.HasAttribute(attrs, semconv.HTTPRequestMethodPost), "no http.request.method")
-		is.True(t, oteltest.HasAttributeKey(attrs, semconv.URLFullKey), "no url.full")
+		is.True(t, oteltest.HasAttribute(attrs, semconv.URLFull(rec.endpointURL)), "no url.full")
 		is.True(t, oteltest.HasAttributeKey(attrs, semconv.HTTPRequestBodySizeKey), "no http.request.body.size")
 		is.True(t, oteltest.HasAttribute(attrs, semconv.HTTPResponseStatusCode(http.StatusAccepted)), "no http.response.status_code")
 		is.True(t, oteltest.HasAttributeKey(attrs, semconv.HTTPResponseBodySizeKey), "no http.response.body.size")
@@ -522,10 +632,11 @@ func TestNewSender(t *testing.T) {
 	})
 }
 
-// TestSender_SendTransactionalLive sends through Lettermint for real, with the key and the recipient
-// of the one delivered email from email/.env.test or the environment. Every send goes through
-// [sendLive], which refuses a recipient outside [liveDomains] before anything reaches Lettermint.
-func TestSender_SendTransactionalLive(t *testing.T) {
+// TestLiveSendTransactional sends through Lettermint for real, with the key and the recipient of the
+// one delivered email from email/.env.test or the environment. Every send goes through [sendLive],
+// which refuses a recipient outside example.com and maragu.dk before anything reaches Lettermint.
+// The name shares no prefix with the other tests, so running those by name never sends an email.
+func TestLiveSendTransactional(t *testing.T) {
 	sender := letterminttest.NewSender(t)
 
 	if os.Getenv("LETTERMINT_KEY") == "" || os.Getenv("LETTERMINT_TEST_RECIPIENT") == "" {
@@ -576,11 +687,12 @@ func TestSender_SendTransactionalLive(t *testing.T) {
 		})
 		is.True(t, err != nil, "send did not fail")
 		t.Log("Error:", err)
-		is.True(t, strings.HasPrefix(err.Error(), "error sending email, got http status code 422"), err.Error())
+		is.Equal(t, "error sending email, got http status code 422: The domain 'example.com' is not verified or does not belong to your account.", err.Error())
 	})
 }
 
-// A real email must never reach a domain outside [liveDomains], so the guard itself is pinned down.
+// TestCheckLiveRecipient pins down the guard in [sendLive], since a real email must never reach a
+// domain outside example.com and maragu.dk.
 func TestCheckLiveRecipient(t *testing.T) {
 	t.Run("accepts bare addresses at the live domains, in any case", func(t *testing.T) {
 		for _, address := range []model.EmailAddress{"someone@example.com", "Someone@Example.COM", "markus@maragu.dk"} {
@@ -606,9 +718,6 @@ func TestCheckLiveRecipient(t *testing.T) {
 	})
 }
 
-// liveDomains are the only domains a test may send a real email to.
-var liveDomains = []string{"example.com", "maragu.dk"}
-
 // sendLive through the given sender, failing the test before anything is sent when
 // [checkLiveRecipient] refuses the recipient.
 func sendLive(t *testing.T, sender *lettermint.Sender, opts email.SendOptions) error {
@@ -621,8 +730,8 @@ func sendLive(t *testing.T, sender *lettermint.Sender, opts email.SendOptions) e
 	return sender.SendTransactional(t.Context(), opts)
 }
 
-// checkLiveRecipient returns an error unless the address is a single bare address at one of
-// [liveDomains].
+// checkLiveRecipient returns an error unless the address is a single bare address at example.com or
+// maragu.dk, the only domains a test may send a real email to.
 func checkLiveRecipient(address model.EmailAddress) error {
 	parsed, err := mail.ParseAddress(string(address))
 	if err != nil || parsed.Name != "" || parsed.Address != string(address) {
@@ -630,8 +739,8 @@ func checkLiveRecipient(address model.EmailAddress) error {
 	}
 
 	domain := strings.ToLower(parsed.Address[strings.LastIndex(parsed.Address, "@")+1:])
-	if !slices.Contains(liveDomains, domain) {
-		return fmt.Errorf("recipient %q is not at one of %v", address, liveDomains)
+	if domain != "example.com" && domain != "maragu.dk" {
+		return fmt.Errorf("recipient %q is not at example.com or maragu.dk", address)
 	}
 
 	return nil
@@ -659,6 +768,9 @@ type recorder struct {
 	mu    sync.Mutex
 	req   request
 	count int
+
+	// endpointURL the server answers on.
+	endpointURL string
 }
 
 func (r *recorder) set(req request) {
@@ -713,7 +825,9 @@ func newServer(t *testing.T, h http.HandlerFunc) (string, *recorder) {
 	}))
 	t.Cleanup(server.Close)
 
-	return server.URL + "/v1/send", &rec
+	rec.endpointURL = server.URL + "/v1/send"
+
+	return rec.endpointURL, &rec
 }
 
 // newSender with every address configured, backed by [newServer].

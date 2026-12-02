@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"maps"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -42,7 +43,8 @@ type Sender struct {
 }
 
 // NewSenderOptions for [NewSender].
-// Key is a Project API token, and EndpointURL defaults to Lettermint's send endpoint.
+// [NewSenderOptions.Key] is a Project API token, and [NewSenderOptions.EndpointURL] defaults to
+// Lettermint's send endpoint.
 type NewSenderOptions struct {
 	AppName                   string
 	BaseURL                   string
@@ -56,8 +58,8 @@ type NewSenderOptions struct {
 	TransactionalEmailName    string
 }
 
-// NewSender from the given options, panicking on a configured email address that
-// [compose.MustAddress] refuses.
+// NewSender from the given options, panicking on a configured email address with a character that
+// would change the structure of the header it goes into, or a configured name without its address.
 func NewSender(opts NewSenderOptions) *Sender {
 	if opts.Log == nil {
 		opts.Log = slog.New(slog.DiscardHandler)
@@ -68,9 +70,16 @@ func NewSender(opts NewSenderOptions) *Sender {
 	}
 
 	return &Sender{
-		appName:           strings.TrimSpace(opts.AppName),
-		baseURL:           strings.TrimSuffix(opts.BaseURL, "/"),
-		client:            &http.Client{Timeout: 3 * time.Second},
+		appName: strings.TrimSpace(opts.AppName),
+		baseURL: strings.TrimSuffix(opts.BaseURL, "/"),
+		client: &http.Client{
+			// A redirect is not followed, so it fails the send: following it would turn the POST into a
+			// GET without the email, and hand the token to whatever host the redirect names.
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+			Timeout: 3 * time.Second,
+		},
 		emails:            opts.Emails,
 		endpointURL:       strings.TrimSuffix(opts.EndpointURL, "/"),
 		key:               opts.Key,
@@ -82,7 +91,7 @@ func NewSender(opts NewSenderOptions) *Sender {
 }
 
 // SendTransactional email on the project's default route, which Lettermint makes a transactional one.
-// An empty ReplyTo in the options falls back to ReplyToEmailAddress in [NewSenderOptions], and with
+// An empty [email.SendOptions.ReplyTo] falls back to [NewSenderOptions.ReplyToEmailAddress], and with
 // neither of them the email goes out with no reply-to, so replies go to the from address.
 // Lettermint accepts an email to a suppressed recipient like any other, and leaves it unsent.
 func (s *Sender) SendTransactional(ctx context.Context, opts email.SendOptions) error {
@@ -162,14 +171,6 @@ type successResponse struct {
 	MessageID string `json:"message_id"`
 }
 
-// errorResponse from Lettermint, in either of its two shapes: an error object with a code and a
-// message, or a validation error with a message and the errors for each field. Error can also be just
-// the code, as a string.
-type errorResponse struct {
-	Error   json.RawMessage `json:"error"`
-	Message string          `json:"message"`
-}
-
 // sendRequest using the Lettermint API, recording the request and its outcome on the span.
 func (s *Sender) sendRequest(ctx context.Context, span trace.Span, body requestBody) error {
 	span.SetAttributes(
@@ -219,8 +220,8 @@ func (s *Sender) sendRequest(ctx context.Context, span trace.Span, body requestB
 	)
 
 	if res.StatusCode >= 200 && res.StatusCode < 300 {
-		// The email is accepted whatever the body says, and failing the send now would send it again on
-		// retry, so a body without a message ID only goes in the log.
+		// Lettermint has accepted the email, so the send succeeded, and a body without a message ID only
+		// goes in the log.
 		var r successResponse
 		if err := json.Unmarshal(bodyAsBytes, &r); err != nil || r.MessageID == "" {
 			s.log.InfoContext(ctx, "Sent email, but got no message ID", "status code", res.StatusCode, "body", string(bodyAsBytes))
@@ -230,19 +231,11 @@ func (s *Sender) sendRequest(ctx context.Context, span trace.Span, body requestB
 		return nil
 	}
 
-	code, message := parseError(bodyAsBytes)
-
-	if code == "" && message == "" {
-		s.log.InfoContext(ctx, "Error sending email, got http status code", "status code", res.StatusCode, "body", string(bodyAsBytes))
-		err := errors.Newf("error sending email, got http status code %v", res.StatusCode)
-		span.RecordError(err)
-		span.SetStatus(codes.Error, "http error")
-		return err
-	}
-
-	s.log.ErrorContext(ctx, "Error sending email, got error", "status code", res.StatusCode, "error code", code, "message", message, "body", string(bodyAsBytes))
+	s.log.ErrorContext(ctx, "Error sending email", "status code", res.StatusCode, "body", string(bodyAsBytes))
 
 	errMessage := fmt.Sprintf("error sending email, got http status code %v", res.StatusCode)
+
+	code, message := parseError(bodyAsBytes)
 	if code != "" {
 		span.SetAttributes(attribute.String("lettermint.error_code", code))
 		errMessage += ", error code " + code
@@ -259,27 +252,56 @@ func (s *Sender) sendRequest(ctx context.Context, span trace.Span, body requestB
 
 // parseError body from Lettermint into its error code and message, either of which is empty when the
 // body does not have it, as when the body is not JSON at all.
+// Lettermint answers with an error object with a code and a message, or with a validation error with
+// a message and the messages for each field. The message falls back to the first field message, and
+// an error that is just a string is the code when it looks like one, and the message otherwise.
+// Each part is read on its own, so one of an unexpected type does not lose the others.
 func parseError(body []byte) (code, message string) {
-	var r errorResponse
+	var r struct {
+		Error   json.RawMessage `json:"error"`
+		Message json.RawMessage `json:"message"`
+		Errors  json.RawMessage `json:"errors"`
+	}
 	if err := json.Unmarshal(body, &r); err != nil {
 		return "", ""
 	}
 
 	var detail struct {
-		Code    string `json:"code"`
-		Message string `json:"message"`
+		Code    json.RawMessage `json:"code"`
+		Message json.RawMessage `json:"message"`
 	}
 	if err := json.Unmarshal(r.Error, &detail); err == nil {
-		code, message = detail.Code, detail.Message
+		code, message = jsonString(detail.Code), jsonString(detail.Message)
+	} else if s := jsonString(r.Error); s != "" && strings.Trim(s, "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_") == "" {
+		code = s
 	} else {
-		_ = json.Unmarshal(r.Error, &code)
+		message = s
 	}
 
 	if message == "" {
-		message = r.Message
+		message = jsonString(r.Message)
+	}
+
+	if message == "" {
+		var fields map[string]json.RawMessage
+		_ = json.Unmarshal(r.Errors, &fields)
+		for _, field := range slices.Sorted(maps.Keys(fields)) {
+			var messages []string
+			if err := json.Unmarshal(fields[field], &messages); err == nil && len(messages) > 0 {
+				message = messages[0]
+				break
+			}
+		}
 	}
 
 	return code, message
+}
+
+// jsonString value of the raw JSON, or the empty string when it is not a JSON string.
+func jsonString(raw json.RawMessage) string {
+	var s string
+	_ = json.Unmarshal(raw, &s)
+	return s
 }
 
 var _ email.Sender = (*Sender)(nil)
