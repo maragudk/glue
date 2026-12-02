@@ -81,3 +81,14 @@ Alternatives considered:
 - Following redirects, as `net/http` does by default: a 301 or 302 turns the POST into a GET without the email, and the `x-lettermint-token` header goes along to whatever host the redirect names. With any 2xx counting as success, the redirect target answering 200 would make a lost email look sent.
 
 Decision: plain `net/http`, any 2xx is a sent email, no suppression case, and redirects are refused with `http.ErrUseLastResponse`, so a 3xx fails the send like any other non-2xx status. The `postmark` sender still follows redirects. Markus left it that way on purpose: Postmark's API does not redirect sends, so the risk is low, and changing it was outside this work.
+
+## 2026-12-02: The live Lettermint test runs against a sandbox project in CI, and skips without a key
+
+`TestLiveSendTransactional` sends through the real Lettermint API, which is the only way to check what the API accepts and how it refuses. A test that sends real email can't run on every `make test` and CI run, and the project rule is that a test only skips under `-short`.
+
+Alternatives considered:
+
+- An opt-in build tag or variable: the test would almost never run, and CI would never exercise the real API.
+- Failing without the key: the shared CI workflow leaves secrets unset for pull requests from forks, so every fork PR would fail.
+
+Decision: the test runs whenever `LETTERMINT_KEY` is set, with the key of a Lettermint sandbox project, which accepts sends and simulates the outcome without delivering. It skips without the key, a deliberate exception to the skip rule so fork PRs pass. Before any send, it asks for a simulated delivery, which only a sandbox project accepts, and fails if the key is not a sandbox key. Every recipient is a fixed `example.com` address.

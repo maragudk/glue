@@ -453,17 +453,22 @@ func TestNewSender(t *testing.T) {
 	}
 }
 
-// TestLiveSendTransactional sends through the Lettermint API for real, with the key from
-// email/.env.test or the environment. Run it with the key of a sandbox project, which accepts a send
-// and simulates the outcome without delivering. It skips without LETTERMINT_KEY, and every recipient
-// is a fixed example.com address.
+// TestLiveSendTransactional sends through the Lettermint API for real, with the key of a sandbox
+// project from email/.env.test or the environment. A sandbox project accepts a send and simulates the
+// outcome without delivering, and [requireSandbox] fails the test before any send when the key is not
+// for one. Every recipient is a fixed example.com address.
+// It skips without LETTERMINT_KEY, unlike a test missing anything else, because CI leaves the key unset
+// for pull requests from forks, which get no secrets.
 // The name shares no prefix with the other tests, so running those by name never sends an email.
 func TestLiveSendTransactional(t *testing.T) {
 	sender := letterminttest.NewSender(t)
 
-	if os.Getenv("LETTERMINT_KEY") == "" {
-		t.Skip("set LETTERMINT_KEY to send through Lettermint")
+	key := os.Getenv("LETTERMINT_KEY")
+	if key == "" {
+		t.Skip("set LETTERMINT_KEY to a sandbox project's key to send through Lettermint")
 	}
+
+	requireSandbox(t, key)
 
 	t.Run("sends an email with a non-ASCII display name", func(t *testing.T) {
 		sr := oteltest.NewSpanRecorder(t)
@@ -504,12 +509,43 @@ func TestLiveSendTransactional(t *testing.T) {
 		is.True(t, err != nil, "send did not fail")
 		t.Log("Error:", err)
 
-		// The wording is Lettermint's to change, so only the status and that a message came with it are
-		// checked.
+		// The wording is Lettermint's to change, so only the status and that a message, rather than an
+		// error code, came with it are checked.
 		message, found := strings.CutPrefix(err.Error(), "error sending email, got http status code 422: ")
 		is.True(t, found, "error is not a 422 with a message")
 		is.True(t, message != "", "error has no message from Lettermint")
 	})
+}
+
+// requireSandbox fails the test unless the key is for a Lettermint sandbox project. It sends a request
+// for a simulated delivery, which only a sandbox project accepts, from an unverified domain to
+// example.com, so a live project refuses it on both counts and sends nothing.
+func requireSandbox(t *testing.T, key string) {
+	t.Helper()
+
+	body := `{"from":"nobody@example.com","to":["someone@example.com"],"subject":"glue Lettermint sandbox check",` +
+		`"html":"<p>Sandbox check.</p>","sandbox_result":"delivered"}`
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "https://api.lettermint.co/v1/send", strings.NewReader(body))
+	is.NotError(t, err)
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("x-lettermint-token", key)
+
+	res, err := http.DefaultClient.Do(req)
+	is.NotError(t, err)
+	defer func() {
+		_ = res.Body.Close()
+	}()
+
+	resBody, err := io.ReadAll(res.Body)
+	is.NotError(t, err)
+
+	var r struct {
+		Sandbox bool `json:"sandbox"`
+	}
+	if res.StatusCode != http.StatusAccepted || json.Unmarshal(resBody, &r) != nil || !r.Sandbox {
+		t.Fatalf("LETTERMINT_KEY is not for a sandbox project: got http status code %v and body %s", res.StatusCode, resBody)
+	}
 }
 
 // request received by the test server.
