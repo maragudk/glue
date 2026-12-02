@@ -1,0 +1,184 @@
+# Diary: Lettermint transactional email sender
+
+Add a Lettermint sender (`email/lettermint`) alongside the existing Postmark sender, so apps built on glue can send transactional email through an EU-based provider and depend less on US tech companies at runtime. As part of the same change, drop the provider-hosted `unsubscribe` keyword and remove the dead broadcast/marketing code from `email/postmark`.
+
+## Step 1: Research and requirements
+
+**Author:** main
+
+### Prompt Context
+
+**Verbatim prompt:** Look into what it would take to support https://lettermint.co as a transactional email provider, and how it differs from Postmark. I'd like to lessen my reliance on US tech companies at app runtime.
+
+**Interpretation:** Research Lettermint as a provider (company, hosting, API, behaviours), compare it with what glue's Postmark sender relies on, and outline the work to support it in glue.
+
+**Inferred intent:** Find a runtime email path that isn't owned by or hosted on US companies, without losing what glue's sender currently guarantees.
+
+### What I did
+
+I read `/email/email.go`, `/email/postmark/postmark.go`, its tests, and `/email/postmarktest/helper.go` to see what the Postmark sender depends on: the `outbound` message stream, the `X-Postmark-Server-Token` header, treating ErrorCode 406 (inactive recipient) as success, the `{{{ pm:unsubscribe }}}` placeholder behind the `unsubscribe` keyword, and the RFC 5322/2047 name encoding and header-structure guard (see the 2026-08-10 entry in `/docs/decisions.md`). A research sub-agent read Lettermint's docs, legal pages, and Go SDK, and checked DNS and whois for its API hosts.
+
+Findings: Lettermint B.V. is a Dutch company. It started in January 2025 and has a very small team. It runs its own KumoMTA on UpCloud in Amsterdam, with backups on OVH in Germany. None of the sub-processors that handle email are US-owned, and the API resolves directly to UpCloud, with no Cloudflare or AWS in front. Sends go to `POST https://api.lettermint.co/v1/send` with an `x-lettermint-token` header and lowercase JSON fields (`from`, `to[]`, `reply_to[]`, `subject`, `html`, `text`, `route`, ...). A successful send returns 202 with `{"message_id","status"}`. Errors come back as either `{"error":{"code","message"}}` or `{"message","errors":{...}}`. Routes replace Postmark's message streams, and the default route is transactional. A send to a suppressed address is accepted with 202 and skipped silently, reported only by webhook, so there is no counterpart to Postmark's 406. Transactional routes have no unsubscribe placeholder.
+
+A second sub-agent checked `../modelokaler`, which Markus remembered using the unsubscribe link. It does use it, for booking-confirmation notifications, but through its own pre-glue Postmark client, so glue changes don't affect it. That app keeps no record of opt-outs. Only Postmark's suppression list does.
+
+Decisions with Markus, made one at a time:
+
+- Add Lettermint alongside Postmark rather than replace it.
+- Drop the `unsubscribe` keyword entirely.
+- Remove the dead broadcast code.
+- Run a live integration test against his Lettermint account. It sends from `support@mail.maragu.dev`, with reply-to `support@maragu.dev`, to his inbox. Credentials live in `/email/.env.test`, which must be gitignored.
+
+I chose plain `net/http` over the young Lettermint Go SDK, to match the Postmark sender and avoid a dependency.
+
+### Why
+
+The `email.Sender` interface already isolates apps from the provider, so a second sender is cheap and keeps Postmark as a fallback while Lettermint's deliverability is unproven. Provider-hosted unsubscribe links keep the opt-out record inside the provider. That makes switching providers lossy, and Lettermint offers no such link for transactional email anyway.
+
+### What worked
+
+Reading the Postmark sender first gave a concrete checklist of behaviours to compare against Lettermint. Checking modelokaler before deciding on the `unsubscribe` keyword showed a real use of it, which changed the recommendation and made the cost of dropping it clear.
+
+### What didn't work
+
+Nothing failed in this step. One harness quirk came up: a compound shell command mixing file edits with `git status` was refused in the worktree with "this command names git in a form too complex to verify that it stays inside the worktree". Splitting it into plain commands avoided this.
+
+### What I learned
+
+Lettermint reports suppression only asynchronously. A glue sender can't tell a suppressed send from a delivered one at send time, and doesn't need to.
+
+### What was tricky
+
+Two behaviours aren't documented and can only be settled with real sends: whether Lettermint's `from`/`to`/`reply_to` accept RFC 2047 encoded-word display names (glue emits `=?utf-8?b?...?=` for non-ASCII names), and the exact body of a rejected send.
+
+### What warrants review
+
+The decision to drop `unsubscribe` is a breaking change for any glue app passing that keyword. It now has to provide its own unsubscribe handling.
+
+### Future work
+
+Lettermint supports an `Idempotency-Key` header, which could make job retries safe from double sends. `email.SendOptions` has no stable key to use, so it's out of scope for now.
+
+## Step 2: First build of the sender (reconstructed)
+
+**Author:** lettermint-reviewer, reconstructing the work of the first builder (lettermint-builder) from its commits
+
+### Prompt Context
+
+**Verbatim prompt:** Not recorded. The first builder was stopped before it wrote its diary steps, and its brief is not in this file.
+
+**Interpretation:** Build the decisions from step 1: a Lettermint sender beside Postmark, the `unsubscribe` keyword and broadcast code gone, and a live test against Markus's account.
+
+**Inferred intent:** Have a working, tested `email/lettermint` sender that apps can swap in for `postmark` behind `email.Sender`.
+
+### What I did
+
+This step is reconstructed from the five commits the first builder left, because it was stopped before writing anything here, and its live-test findings were lost with it.
+
+- `4ca325a` added `.env.test` to `/.gitignore`, so `/email/.env.test` with the real `LETTERMINT_KEY` can't be committed.
+- `303f683` dropped the `unsubscribe` keyword, the `{{{ pm:unsubscribe }}}` tag, the footer around `{{unsubscribe}}` in `/email/emails/layout.html`, and the unreachable `broadcast` stream and `MarketingEmailAddress`/`MarketingEmailName` from `postmark.NewSenderOptions` and `/email/postmarktest/helper.go`. It added the 2026-12-02 entry to `/docs/decisions.md`.
+- `f8ed777` moved the HTML rendering (`compose.HTML`) and the address encoding and guards (`compose.Address`, `compose.MustAddress`, `compose.MustHaveAddress`) from `/email/postmark/postmark.go` into `/email/internal/compose`, with their tests, so both senders share one implementation.
+- `32e3970` added `lettermint.Sender` in `/email/lettermint/lettermint.go`, `letterminttest.NewSender` in `/email/letterminttest/helper.go`, and an `httptest`-backed test suite plus a live test in `/email/lettermint/lettermint_test.go`.
+- `e9f548f` added package doc comments to `postmark` and `lettermint`.
+
+The live test, as committed, sent one real email to `LETTERMINT_TEST_RECIPIENT`, made a rejected send to `ok@lettermint.dev`, and sent a second, accepted email to `ok@lettermint.dev`, Lettermint's address for simulated deliveries.
+
+### Why
+
+Sharing `compose` keeps the escaping and header-injection guards from the 2026-08-10 decision in one place, so the two senders can't drift apart on security behaviour.
+
+### What worked
+
+The commits split cleanly into removal, move, and addition, which made this reconstruction and the later review straightforward.
+
+### What didn't work
+
+The builder ran its live test, which sent real email to `ok@lettermint.dev`. Markus had not agreed to email going to any domain but his own, and the main agent stopped the builder mid-run, before its self-review. A new rule came out of it, now in the Memory section of `/AGENTS.md`: real sends through a live provider may only go to addresses at `example.com` or `maragu.dk`, never another live domain, provider test domains included.
+
+### What I learned
+
+A provider's sandbox address is still a live domain, run by a third party. "It's only a test address" is not consent.
+
+### What was tricky
+
+Nothing in the code stood in the way of a send to any domain. The live test read its recipients from code and the environment, with no check on where they pointed.
+
+### What warrants review
+
+Whether the reconstruction matches what the first builder meant; its own reasoning is gone. The commits are the record.
+
+### Future work
+
+None beyond the fix and review in step 3.
+
+## Step 3: Fix the live test, run it once, and review the branch
+
+**Author:** lettermint-reviewer
+
+### Prompt Context
+
+**Verbatim prompt:** (from the main agent's brief, abridged to its tasks) 1. Fix the live test in `/email/lettermint/lettermint_test.go` (around lines 565 and 581, which send to `ok@lettermint.dev`). Remove every send to a domain outside `example.com`/`maragu.dk`. [...] 2. Run the live test once. Report whether Lettermint accepted the RFC 2047 encoded-word display names (glue emits `=?utf-8?b?...?=` for non-ASCII names), the message ID(s), and the real error body of the rejected send. If the real shapes differ from what the code expects, fix the code and tests. 3. Review the whole branch (`git diff main...HEAD`) against the requirements below, and fix what falls short. Use your self-review process. Every fix to behaviour must prove itself: plant the fault, show the test fails, then remove the fault. 4. Write the diary with the diary skill.
+
+**Interpretation:** Make the live test unable to email anyone outside the two allowed domains, use it exactly once, then review and harden the first builder's work.
+
+**Inferred intent:** Get the branch to a state Markus can review without worrying about where test email goes, with the real Lettermint behaviour pinned down instead of guessed.
+
+### What I did
+
+**Live test.** I rewrote the live test in `/email/lettermint/lettermint_test.go`. Every real send now goes through a `sendLive` helper, which calls `checkLiveRecipient` and fails the test before sending unless the recipient is a single bare address at exactly `example.com` or `maragu.dk`. The guard uses `mail.ParseAddress` and requires that the parsed address equals the input, so `someone@evil.com,markus@maragu.dk`, a display-name form, subdomains, and a trailing dot are all refused. `TestCheckLiveRecipient` pins the guard down. I planted two faults: a suffix match, which failed with `accepted someone@sub.example.com`, and a dropped bare-address check, which failed with `accepted "Markus" <markus@maragu.dk>`. I restored both. The two `ok@lettermint.dev` sends are gone. The rejected send now goes from `nobody@example.com` to `someone@example.com`, with a logger on `t.Output()` so the raw body shows in the test output. A grep of the whole repo for addresses outside `example.com`/`maragu.dk` found only the from and reply-to addresses on `maragu.dev`, which receive nothing from a send, and the `ok@lettermint.dev` mention in the new Memory entry in `/AGENTS.md`.
+
+**The one live run.** Before running it, I checked every recipient in the code path: `LETTERMINT_TEST_RECIPIENT` is `markus@maragu.dk`, and the rejected send goes to `someone@example.com`. There are no cc or bcc fields. I ran it with `go test ./email/lettermint -run '^TestSender_SendTransactionalLive$' -count=1 -v`:
+
+- The real send to Markus, with to-name "Søren Testersen" and reply-to name "Maragu Støtte", both B-encoded, was accepted with message ID `b20dee1e-0d72-462e-b581-791e2f41c7ff`. So Lettermint's API takes encoded-word display names without complaint. Whether they render correctly is for Markus to check in his inbox.
+- The rejected send came back 422 with `{"message":"The domain 'example.com' is not verified or does not belong to your account.","errors":{"from":["The domain 'example.com' is not verified or does not belong to your account."]}}`, the validation shape the unit tests already used. No code change was needed. The live test now asserts that exact error message.
+
+Then I moved `/email/.env.test` aside for the rest of my work, so that no later test run, mine or a reviewer's, could send again. I moved it back at the end.
+
+**Review.** Two competing reviewers read `git diff main...HEAD`. I fixed the issues both raised, plus a serious one:
+
+- Redirects. The default `http.Client` follows a 302 by turning the POST into a GET without the email, and forwards `x-lettermint-token` to the redirect target. Both reviewers reproduced this against local servers. With any 2xx counting as success, the email was silently lost. `NewSender` now sets `CheckRedirect` to return `http.ErrUseLastResponse`, so a 3xx is a non-2xx error. The new test failed first with `send did not fail`.
+- `parseError` was all-or-nothing. One field of an unexpected type, such as `{"error":{"code":422,"message":"Y"}}`, dropped everything, and a validation body without a top-level `message` gave nothing. It now reads each part as `json.RawMessage` on its own, falls back to the first field message (keys sorted), and treats a string `error` as a code only when it is all `A-Z0-9_`, so `{"error":"Unauthenticated."}` no longer puts free text into `lettermint.error_code`. Five new table cases failed first with only the status in the error.
+- Logging. An unparseable non-2xx, typically a 5xx, was logged at Info, while a parsed 4xx was logged at Error, through two near-identical branches. Now there is one path at Error, logging the status and body. The code and message go into the returned error.
+- Tests. The new tests check that a failed send is not retried (one request each, planted with an extra POST on the failure path, which failed), and that the default endpoint is `https://api.lettermint.co/v1/send`. That test sends with an already cancelled context, so nothing reaches the network; a planted typo in the URL failed it. A trailing slash is trimmed from `EndpointURL`, `url.full` is checked by value, and a 202 JSON body without `message_id` succeeds with no message ID on the span.
+- Comments. The public `NewSender` doc linked `[compose.MustAddress]` in an internal package; it now states the contract. Comments mentioning callers, retries, or "the job queue" now speak from the package's side. Same for `compose`'s package doc, `MustAddress`, and `MustHaveAddress`, which had moved from `postmark` and still looked outward. Identifiers in the `NewSenderOptions`, `SendTransactional`, and `letterminttest.NewSender` docs are now doclinks.
+- The package-level `liveDomains` variable, used in one function, is inlined.
+- The live test is renamed `TestLiveSendTransactional`. As `TestSender_SendTransactionalLive`, it matched `go test -run TestSender_SendTransactional`, so running the unit tests by name would have sent a real email.
+
+Commits: `07708a9` (live test), `08670fc` (redirects, error parsing, tests), `cd98295` (comments).
+
+### Why
+
+The first builder's live test had nothing between its code and a send to any domain. The review fixes close a silent-loss path (redirects), make error reports carry what Lettermint said even when the body is a little off, and stop accidental live sends.
+
+### What worked
+
+Running the unit tests with `/email/.env.test` moved aside made the live test skip in every later run. That turned "don't run it again" from something to remember into something the environment enforces. Both reviewers independently found the redirect issue and the `parseError` gaps, which made those easy to prioritise.
+
+### What didn't work
+
+- A single compound shell command that copied files and ran `sed` and `gofmt` was refused with "This session is isolated in the worktree ..., but this command is too complex to verify that it stays inside the worktree. Refusing to run it". Plain edits avoided it.
+- I first backed up a test file to the scratchpad path, but `cp` had written it to `$TMPDIR`, so the restore failed with `cp: .../scratchpad/lt_backup.go: No such file or directory`, leaving a planted fault in place for one command. I restored from `$TMPDIR` and checked the guard test passed again.
+- My first plant for "no retries" (a cloned request sent twice) broke many unrelated tests, because the clone shared the body reader. A cleaner plant, an extra POST on the failure path, isolated the check.
+- `make lint` once failed with `Error: parallel golangci-lint is running`, from another agent's run, and passed on retry.
+
+### What I learned
+
+`maragu.dev/env.Load` overwrites variables that are already set, so `/email/.env.test` beats the shell environment. You can't point the live test at a different recipient from the command line while that file exists. Go's `http.Client` drops `Authorization` and `Cookie` on a cross-host redirect, but forwards custom headers like `x-lettermint-token`.
+
+### What was tricky
+
+Keeping to one real send to Markus while still running the full suite several times. Without moving the env file aside, `make test` and plain `go test ./...` would each send one.
+
+### What warrants review
+
+- Markus: check the email with message ID `b20dee1e-0d72-462e-b581-791e2f41c7ff` in his inbox. The to-name should read "Søren Testersen" and the reply-to name "Maragu Støtte". If either shows the raw `=?utf-8?b?...?=`, Lettermint needs raw UTF-8 names instead.
+- The live test still runs on every `make test` when `/email/.env.test` exists, and sends one real email each time. It skips rather than fails when the variables are missing, as the brief asked, which goes against the Go skill's rule that only `-short` may skip.
+- `postmark.Sender` has the same redirect behaviour. I left it alone, since postmark behaviour was meant to stay unchanged.
+
+### Future work
+
+- Gate the live test behind an explicit opt-in, such as a build tag or a dedicated variable, so `make test` never sends by default.
+- Move the per-send preamble shared by both senders (template and recipient checks, reply-to fallback, keyword copy) into `compose`, instead of keeping two copies that match only by duplication.
+- An exported error type with the status, code, and message, so apps can tell permanent failures from transient ones without matching strings.
+- Refuse redirects in `postmark.Sender` too.
+- Update the "Transactional emails are sent using postmark" line in `/AGENTS.md`, and record the Lettermint design choices in `/docs/decisions.md`.
