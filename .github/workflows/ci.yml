@@ -21,6 +21,8 @@ jobs:
 
   test:
     uses: maragudk/workflows/.github/workflows/test.yml@main
+    secrets: inherit
     with:
       s3: true
       postgres: true
+      secret-env: LETTERMINT_KEY
