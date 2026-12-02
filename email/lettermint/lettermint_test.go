@@ -88,6 +88,19 @@ func TestSender_SendTransactional(t *testing.T) {
 		is.Equal(t, `<transactional@example.com>`, fields["from"].(string))
 	})
 
+	t.Run("sends the given reply-to instead of the configured one", func(t *testing.T) {
+		sender, rec := newSender(t, nil)
+
+		opts := newSendOptions()
+		opts.ReplyTo = "someone@example.com"
+		opts.ReplyToName = "Someone"
+
+		err := sender.SendTransactional(t.Context(), opts)
+		is.NotError(t, err)
+
+		is.EqualSlice(t, []any{`"Someone" <someone@example.com>`}, rec.get().fields(t)["reply_to"].([]any))
+	})
+
 	// The sender fills in these three itself, from what it and the send were given, and the templates
 	// under emails use them.
 	t.Run("replaces the always-included keywords in the email", func(t *testing.T) {
@@ -106,7 +119,7 @@ func TestSender_SendTransactional(t *testing.T) {
 		is.True(t, strings.Contains(html, `href="http://localhost:1234"`), "baseURL keyword was not replaced")
 	})
 
-	// The sender checks the options with the rules it shares with the other senders, tested with them.
+	// The options are checked before anything is sent.
 	t.Run("panics on a reply-to name without an address, before sending anything", func(t *testing.T) {
 		sender, rec := newSender(t, nil)
 

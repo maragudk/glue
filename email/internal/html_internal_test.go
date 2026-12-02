@@ -10,7 +10,7 @@ import (
 	"maragu.dev/glue/model"
 )
 
-func TestHTML(t *testing.T) {
+func TestRenderHTML(t *testing.T) {
 	emails := os.DirFS("../emails")
 
 	// The keywords and the preheader go in, and the layout and the email under them stay markup, or

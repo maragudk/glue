@@ -45,8 +45,10 @@ func address(name string, email model.EmailAddress) (NameAndEmail, error) {
 	return addr.String(), nil
 }
 
-// MustAddress as [address], panicking instead of returning an error, with option in the panic so it
-// says which address to fix.
+// MustAddress returns a name and email combo ready for a from, to, or reply-to header, or an empty
+// combo for an empty address, like [address] does. It panics where [address] would return an error,
+// with that error wrapped, and on a display name without an address, with a message, naming option in
+// both so the panic says which address to fix.
 func MustAddress(option, name string, email model.EmailAddress) NameAndEmail {
 	mustHaveAddress(option, name, email)
 

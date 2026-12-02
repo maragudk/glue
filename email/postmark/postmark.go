@@ -61,8 +61,8 @@ func NewSender(opts NewSenderOptions) *Sender {
 	return &Sender{
 		client: &http.Client{Timeout: 3 * time.Second},
 		composer: internal.Composer{
-			AppName: strings.TrimSpace(opts.AppName),
-			BaseURL: strings.TrimSuffix(opts.BaseURL, "/"),
+			AppName: opts.AppName,
+			BaseURL: opts.BaseURL,
 			Emails:  opts.Emails,
 			ReplyTo: internal.MustAddress("ReplyToEmailAddress", opts.ReplyToEmailName, opts.ReplyToEmailAddress),
 		},

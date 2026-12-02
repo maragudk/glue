@@ -17,9 +17,18 @@ import (
 )
 
 func TestComposer_Compose(t *testing.T) {
-	t.Run("composes the recipient, the configured reply-to, and the HTML body", func(t *testing.T) {
-		e, err := newComposer().Compose(noSpan(t), newSendOptions())
+	t.Run("composes the recipient, the configured reply-to, and the HTML body, leaving the span alone", func(t *testing.T) {
+		sr := oteltest.NewSpanRecorder(t)
+
+		_, span := otel.Tracer("test").Start(t.Context(), "test")
+		e, err := newComposer().Compose(span, newSendOptions())
+		span.End()
 		is.NotError(t, err)
+
+		spans := sr.Ended()
+		is.Equal(t, 1, len(spans))
+		is.Equal(t, codes.Unset, spans[0].Status().Code)
+		is.Equal(t, 0, len(spans[0].Events()))
 
 		is.Equal(t, `"You" <you@example.com>`, e.To)
 		is.Equal(t, `"Supporter" <support@example.com>`, e.ReplyTo)
@@ -89,6 +98,20 @@ func TestComposer_Compose(t *testing.T) {
 		is.True(t, strings.Contains(e.HTML, `href="http://localhost:1234"`), "baseURL keyword was not replaced")
 	})
 
+	t.Run("trims whitespace from the app name and a trailing slash from the base URL", func(t *testing.T) {
+		c := newComposer()
+		c.AppName = " Appy\n"
+		c.BaseURL = "http://localhost:1234/"
+
+		opts := newSendOptions()
+		opts.Template = "new-email-notification"
+
+		e, err := c.Compose(noSpan(t), opts)
+		is.NotError(t, err)
+		is.True(t, strings.Contains(e.HTML, ">Appy</a>"), "appName keyword was not trimmed")
+		is.True(t, strings.Contains(e.HTML, `href="http://localhost:1234"`), "baseURL keyword was not trimmed")
+	})
+
 	// The always-included keywords cannot be set in the options, so a keyword of the same name is
 	// overwritten.
 	t.Run("overrides given keywords with the same names as the always-included ones", func(t *testing.T) {
@@ -116,7 +139,7 @@ func TestComposer_Compose(t *testing.T) {
 	})
 
 	// Nothing an address can be made to say from outside produces any of these, so each one is a
-	// mistake in the options given, and panics rather than failing the send.
+	// mistake in the options given, and panics rather than returning an error.
 	panics := []struct {
 		name     string
 		adjust   func(opts *email.SendOptions)
@@ -147,6 +170,14 @@ func TestComposer_Compose(t *testing.T) {
 			adjust:   func(opts *email.SendOptions) { opts.ReplyToName = "Someone" },
 			expected: `the reply-to has a display name "Someone" but no email address`,
 		},
+		{
+			name: "panics without a template before looking at the addresses",
+			adjust: func(opts *email.SendOptions) {
+				opts.Template = ""
+				opts.To = "you@example.com>, <evil@example.com"
+			},
+			expected: "no email template given",
+		},
 	}
 
 	for _, test := range panics {
@@ -167,8 +198,8 @@ func TestComposer_Compose(t *testing.T) {
 		})
 	}
 
-	// An address can be made hostile by whoever supplies it, so a refused one fails the send and does
-	// not panic: panicking would hand anyone who can influence an address a way to stop the process.
+	// An address can be made hostile by whoever supplies it, so a refused one is an error and does not
+	// panic: panicking would hand anyone who can influence an address a way to stop the process.
 	refused := []struct {
 		name     string
 		adjust   func(opts *email.SendOptions)
@@ -186,6 +217,15 @@ func TestComposer_Compose(t *testing.T) {
 			adjust:   func(opts *email.SendOptions) { opts.ReplyTo = "someone@example.com\r\nBcc: evil@example.com" },
 			expected: `error creating reply-to: email address contains '\r', which would change the structure of the header`,
 			status:   "invalid reply-to",
+		},
+		{
+			name: "returns error on a refused recipient address before checking the reply-to",
+			adjust: func(opts *email.SendOptions) {
+				opts.To = "you@example.com>, <evil@example.com"
+				opts.ReplyToName = "Someone"
+			},
+			expected: `error creating recipient: email address contains '>', which would change the structure of the header`,
+			status:   "invalid recipient",
 		},
 	}
 
@@ -219,7 +259,7 @@ func newComposer() internal.Composer {
 		AppName: "Appy",
 		BaseURL: "http://localhost:1234",
 		Emails:  os.DirFS("../emails"),
-		ReplyTo: internal.MustAddress("ReplyToEmailAddress", "Supporter", "support@example.com"),
+		ReplyTo: internal.MustAddress("SomeOption", "Supporter", "support@example.com"),
 	}
 }
 

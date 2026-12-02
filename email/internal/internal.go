@@ -1,11 +1,11 @@
-// Package internal composes an email from [email.SendOptions] the same way for every sender: it checks
-// the options, renders the HTML body, and encodes the name-and-address combos for the from, to, and
-// reply-to headers.
+// Package internal composes an email from [email.SendOptions]: it checks the options, renders the HTML
+// body, and encodes the name-and-address combos for the from, to, and reply-to headers.
 package internal
 
 import (
 	"io/fs"
 	"maps"
+	"strings"
 
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
@@ -15,9 +15,10 @@ import (
 	"maragu.dev/glue/model"
 )
 
-// Composer of emails, with what a sender was configured with.
-// AppName and BaseURL are the appName and baseURL keywords in every email, Emails holds the templates
-// and their layout, and ReplyTo is the reply-to for an email whose options give none.
+// Composer of emails.
+// AppName and BaseURL are the appName and baseURL keywords in every email, AppName trimmed of
+// surrounding whitespace and BaseURL of a trailing slash. Emails holds the templates and their layout,
+// and ReplyTo is the reply-to for an email whose options give none.
 type Composer struct {
 	AppName string
 	BaseURL string
@@ -25,7 +26,7 @@ type Composer struct {
 	ReplyTo NameAndEmail
 }
 
-// Email composed from [email.SendOptions], ready to go into a request to a provider.
+// Email composed from [email.SendOptions] by [Composer.Compose].
 // ReplyTo is empty when neither the options nor the [Composer] has a reply-to.
 type Email struct {
 	To      NameAndEmail
@@ -35,7 +36,8 @@ type Email struct {
 
 // Compose the [Email] for the given options, recording an address it refuses on the span.
 // It panics without a template or a recipient address, and on a reply-to name without its address,
-// since nothing an address can be made to say from outside produces any of those. A recipient or
+// since nothing an address can be made to say from outside produces any of those. It also panics when
+// the template or the layout cannot be read from [Composer.Emails]. A recipient or
 // reply-to address with a character that would change the structure of the header is an error
 // instead, because whoever supplies an address can make it hostile.
 // An empty reply-to in the options falls back to [Composer.ReplyTo]. The keywords are copied, so the
@@ -70,8 +72,8 @@ func (c Composer) Compose(span trace.Span, opts email.SendOptions) (Email, error
 
 	keywords := model.Keywords{}
 	maps.Copy(keywords, opts.Keywords)
-	keywords["appName"] = c.AppName
-	keywords["baseURL"] = c.BaseURL
+	keywords["appName"] = strings.TrimSpace(c.AppName)
+	keywords["baseURL"] = strings.TrimSuffix(c.BaseURL, "/")
 	keywords["name"] = opts.ToName
 
 	return Email{
