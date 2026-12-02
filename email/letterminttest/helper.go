@@ -27,9 +27,9 @@ func NewSender(t *testing.T) *lettermint.Sender {
 		BaseURL:                   env.GetStringOrDefault("BASE_URL", "http://localhost:8080"),
 		Emails:                    email.GetTemplates(),
 		Key:                       env.GetStringOrDefault("LETTERMINT_KEY", "test"),
-		ReplyToEmailAddress:       model.EmailAddress(env.GetStringOrDefault("REPLY_TO_EMAIL_ADDRESS", "support@maragu.dev")),
+		ReplyToEmailAddress:       model.EmailAddress(env.GetStringOrDefault("REPLY_TO_EMAIL_ADDRESS", "support@example.com")),
 		ReplyToEmailName:          env.GetStringOrDefault("REPLY_TO_EMAIL_NAME", "Support"),
-		TransactionalEmailAddress: model.EmailAddress(env.GetStringOrDefault("TRANSACTIONAL_EMAIL_ADDRESS", "support@mail.maragu.dev")),
+		TransactionalEmailAddress: model.EmailAddress(env.GetStringOrDefault("TRANSACTIONAL_EMAIL_ADDRESS", "transactional@example.com")),
 		TransactionalEmailName:    env.GetStringOrDefault("TRANSACTIONAL_EMAIL_NAME", "Transactional"),
 	})
 }
