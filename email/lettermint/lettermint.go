@@ -1,5 +1,4 @@
 // Package lettermint sends transactional emails through Lettermint, an email provider based in the EU.
-// See https://lettermint.co/docs
 package lettermint
 
 import (

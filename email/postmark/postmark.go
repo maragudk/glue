@@ -1,3 +1,4 @@
+// Package postmark sends transactional emails through Postmark.
 package postmark
 
 import (
