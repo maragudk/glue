@@ -1,6 +1,4 @@
-// Package compose renders the HTML body of an email and the name-and-address combos for its from,
-// to, and reply-to headers.
-package compose
+package internal
 
 import (
 	"fmt"
@@ -16,7 +14,7 @@ import (
 // string or an RFC 2047 encoded-word, and is left out entirely when empty.
 type NameAndEmail = string
 
-// Address returns a name and email combo ready for a from, to, or reply-to header, and an error if
+// address returns a name and email combo ready for a from, to, or reply-to header, and an error if
 // [structuralRune] finds a character in the address that would change the structure of the header.
 // The address is lowercased and trimmed of surrounding whitespace first. An address that is empty by
 // then gives an empty combo, name and all, for a field to leave out.
@@ -25,14 +23,14 @@ type NameAndEmail = string
 // string or encoded-word. Between that and the check on the address, neither part can turn one
 // address into several or end the header line. Nothing here checks that the address is deliverable
 // or even well-formed, and an address that passes is used exactly as given.
-func Address(name string, email model.EmailAddress) (NameAndEmail, error) {
-	address := mail.Address{Address: email.ToLower().String()}
+func address(name string, email model.EmailAddress) (NameAndEmail, error) {
+	addr := mail.Address{Address: email.ToLower().String()}
 
-	if address.Address == "" {
+	if addr.Address == "" {
 		return "", nil
 	}
 
-	if r, found := structuralRune(address.Address); found {
+	if r, found := structuralRune(addr.Address); found {
 		return "", errors.Newf("email address contains %q, which would change the structure of the header", r)
 	}
 
@@ -40,30 +38,30 @@ func Address(name string, email model.EmailAddress) (NameAndEmail, error) {
 	// Q-encoding leaves a backslash bare, which makes the encoded-word unparseable. B-encoding has no
 	// such gap, so encode those names here and leave only the address to [mail.Address.String].
 	if needsEncodedWord(name) {
-		return mime.BEncoding.Encode("utf-8", name) + " " + address.String(), nil
+		return mime.BEncoding.Encode("utf-8", name) + " " + addr.String(), nil
 	}
 
-	address.Name = name
-	return address.String(), nil
+	addr.Name = name
+	return addr.String(), nil
 }
 
-// MustAddress as [Address], panicking instead of returning an error, with option in the panic so it
+// MustAddress as [address], panicking instead of returning an error, with option in the panic so it
 // says which address to fix.
 func MustAddress(option, name string, email model.EmailAddress) NameAndEmail {
-	MustHaveAddress(option, name, email)
+	mustHaveAddress(option, name, email)
 
-	combo, err := Address(name, email)
+	combo, err := address(name, email)
 	if err != nil {
 		panic(errors.Wrap(err, "error creating name and email for %v", option))
 	}
 	return combo
 }
 
-// MustHaveAddress panics when a display name came without an address to go with it, naming what
+// mustHaveAddress panics when a display name came without an address to go with it, naming what
 // carried the two so the panic says which one to fix. A name addresses nobody on its own, so the two
 // apart are a mistake where they were chosen, not something an address can be made to do from
-// outside. Left alone, [Address] would drop the name along with the empty address.
-func MustHaveAddress(what, name string, email model.EmailAddress) {
+// outside. Left alone, [address] would drop the name along with the empty address.
+func mustHaveAddress(what, name string, email model.EmailAddress) {
 	if name != "" && email.ToLower() == "" {
 		panic(fmt.Sprintf("%v has a display name %q but no email address", what, name))
 	}

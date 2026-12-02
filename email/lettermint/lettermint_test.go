@@ -90,59 +90,6 @@ func TestSender_SendTransactional(t *testing.T) {
 		is.Equal(t, `<transactional@example.com>`, fields["from"].(string))
 	})
 
-	t.Run("encodes non-ASCII display names as encoded-words", func(t *testing.T) {
-		sender, rec := newSender(t, nil)
-
-		opts := newSendOptions()
-		opts.ToName = "Søren Testersen"
-		opts.ReplyTo = "someone@example.com"
-		opts.ReplyToName = "Støtte"
-
-		err := sender.SendTransactional(t.Context(), opts)
-		is.NotError(t, err)
-
-		fields := rec.get().fields(t)
-		is.EqualSlice(t, []any{`=?utf-8?b?U8O4cmVuIFRlc3RlcnNlbg==?= <you@example.com>`}, fields["to"].([]any))
-		is.EqualSlice(t, []any{`=?utf-8?b?U3TDuHR0ZQ==?= <someone@example.com>`}, fields["reply_to"].([]any))
-	})
-
-	t.Run("lowercases the recipient email address", func(t *testing.T) {
-		sender, rec := newSender(t, nil)
-
-		opts := newSendOptions()
-		opts.To = "YOU@Example.COM"
-
-		err := sender.SendTransactional(t.Context(), opts)
-		is.NotError(t, err)
-
-		is.EqualSlice(t, []any{`"You" <you@example.com>`}, rec.get().fields(t)["to"].([]any))
-	})
-
-	t.Run("sends the given reply-to instead of the configured one, lowercased", func(t *testing.T) {
-		sender, rec := newSender(t, nil)
-
-		opts := newSendOptions()
-		opts.ReplyTo = "Someone@Example.com"
-		opts.ReplyToName = "Someone"
-
-		err := sender.SendTransactional(t.Context(), opts)
-		is.NotError(t, err)
-
-		is.EqualSlice(t, []any{`"Someone" <someone@example.com>`}, rec.get().fields(t)["reply_to"].([]any))
-	})
-
-	t.Run("sends the given reply-to without a name", func(t *testing.T) {
-		sender, rec := newSender(t, nil)
-
-		opts := newSendOptions()
-		opts.ReplyTo = "someone@example.com"
-
-		err := sender.SendTransactional(t.Context(), opts)
-		is.NotError(t, err)
-
-		is.EqualSlice(t, []any{`<someone@example.com>`}, rec.get().fields(t)["reply_to"].([]any))
-	})
-
 	// The sender fills in these three itself, from what it and the send were given, and the templates
 	// under emails use them.
 	t.Run("replaces the always-included keywords in the email", func(t *testing.T) {
@@ -161,140 +108,42 @@ func TestSender_SendTransactional(t *testing.T) {
 		is.True(t, strings.Contains(html, `href="http://localhost:1234"`), "baseURL keyword was not replaced")
 	})
 
-	// The always-included keywords cannot be set in the options, so a keyword of the same name is
-	// overwritten.
-	t.Run("overrides a given keyword with the same name as an always-included one", func(t *testing.T) {
+	// The sender checks the options with the rules it shares with the other senders, tested with them.
+	t.Run("panics on a reply-to name without an address, before sending anything", func(t *testing.T) {
 		sender, rec := newSender(t, nil)
 
 		opts := newSendOptions()
-		opts.Template = "new-email-notification"
-		opts.Keywords = model.Keywords{"name": "Someone else"}
+		opts.ReplyToName = "Someone"
 
-		err := sender.SendTransactional(t.Context(), opts)
-		is.NotError(t, err)
-
-		html := rec.get().fields(t)["html"].(string)
-		is.True(t, strings.Contains(html, "<h1>Hi You!</h1>"), "name keyword was not overridden")
-	})
-
-	t.Run("leaves the given keywords alone", func(t *testing.T) {
-		sender, _ := newSender(t, nil)
-
-		opts := newSendOptions()
-		opts.Keywords = model.Keywords{"title": "Hello"}
-
-		err := sender.SendTransactional(t.Context(), opts)
-		is.NotError(t, err)
-
-		is.Equal(t, 1, len(opts.Keywords))
-		is.Equal(t, "Hello", opts.Keywords["title"])
-	})
-
-	t.Run("escapes the keywords and the preheader", func(t *testing.T) {
-		sender, rec := newSender(t, nil)
-
-		opts := newSendOptions()
-		opts.Preheader = `<b>{{title}}</b>`
-		opts.Keywords = model.Keywords{"title": `<script>{{content}}</script>`, "content": "World"}
-
-		err := sender.SendTransactional(t.Context(), opts)
-		is.NotError(t, err)
-
-		html := rec.get().fields(t)["html"].(string)
-		is.True(t, strings.Contains(html, `<span class="preheader">&lt;b&gt;{{title}}&lt;/b&gt;</span>`), "preheader was not escaped, or was expanded")
-		is.True(t, strings.Contains(html, `<h1>&lt;script&gt;{{content}}&lt;/script&gt;</h1>`), "keyword was not escaped, or was expanded")
-	})
-
-	// Nothing an address can be made to say from outside produces any of these, so each one is a
-	// mistake in the options given, and panics rather than failing the send.
-	panics := []struct {
-		name     string
-		adjust   func(opts *email.SendOptions)
-		expected string
-	}{
-		{
-			name:     "panics without a template",
-			adjust:   func(opts *email.SendOptions) { opts.Template = "" },
-			expected: "no email template given",
-		},
-		{
-			name: "panics without a recipient email address",
-			adjust: func(opts *email.SendOptions) {
-				opts.To = " "
-				opts.ToName = ""
-			},
-			expected: "no recipient email address given",
-		},
-		{
-			name:     "panics on a recipient name without an address",
-			adjust:   func(opts *email.SendOptions) { opts.To = "" },
-			expected: "no recipient email address given",
-		},
-		{
-			// Falling back to the configured reply-to here would answer a name with somebody else's
-			// address.
-			name:     "panics on a reply-to name without an address",
-			adjust:   func(opts *email.SendOptions) { opts.ReplyToName = "Someone" },
-			expected: `the reply-to has a display name "Someone" but no email address`,
-		},
-	}
-
-	for _, test := range panics {
-		t.Run(test.name, func(t *testing.T) {
-			sender, rec := newSender(t, nil)
-
-			opts := newSendOptions()
-			test.adjust(&opts)
-
-			defer func() {
-				r := recover()
-				is.True(t, r != nil, "SendTransactional did not panic")
-
-				message, ok := r.(string)
-				is.True(t, ok, "panic value is not a string")
-				is.Equal(t, test.expected, message)
-
-				is.Equal(t, 0, rec.requests())
-			}()
-
-			_ = sender.SendTransactional(t.Context(), opts)
-		})
-	}
-
-	// An address can be made hostile by whoever supplies it, so a refused one fails the send and does
-	// not panic: panicking would hand anyone who can influence an address a way to stop the process.
-	refused := []struct {
-		name     string
-		adjust   func(opts *email.SendOptions)
-		expected string
-	}{
-		{
-			name:     "returns error on a recipient address that would change the structure of the header",
-			adjust:   func(opts *email.SendOptions) { opts.To = "you@example.com>, <evil@example.com" },
-			expected: `error creating recipient: email address contains '>', which would change the structure of the header`,
-		},
-		{
-			name:     "returns error on a reply-to address that would change the structure of the header",
-			adjust:   func(opts *email.SendOptions) { opts.ReplyTo = "someone@example.com\r\nBcc: evil@example.com" },
-			expected: `error creating reply-to: email address contains '\r', which would change the structure of the header`,
-		},
-	}
-
-	for _, test := range refused {
-		t.Run(test.name, func(t *testing.T) {
-			sender, rec := newSender(t, nil)
-
-			opts := newSendOptions()
-			test.adjust(&opts)
-
-			err := sender.SendTransactional(t.Context(), opts)
-			is.True(t, err != nil, "address was not rejected")
-			is.Equal(t, test.expected, err.Error())
-
-			// The address is refused before anything reaches Lettermint.
+		defer func() {
+			r := recover()
+			is.True(t, r != nil, "SendTransactional did not panic")
+			is.Equal(t, `the reply-to has a display name "Someone" but no email address`, r)
 			is.Equal(t, 0, rec.requests())
-		})
-	}
+		}()
+
+		_ = sender.SendTransactional(t.Context(), opts)
+	})
+
+	t.Run("returns error on a recipient address that would change the structure of the header, and records it on the span", func(t *testing.T) {
+		sr := oteltest.NewSpanRecorder(t)
+
+		sender, rec := newSender(t, nil)
+
+		opts := newSendOptions()
+		opts.To = "you@example.com>, <evil@example.com"
+
+		err := sender.SendTransactional(t.Context(), opts)
+		is.True(t, err != nil, "address was not rejected")
+		is.Equal(t, `error creating recipient: email address contains '>', which would change the structure of the header`, err.Error())
+
+		// The address is refused before anything reaches Lettermint.
+		is.Equal(t, 0, rec.requests())
+
+		span := findSpan(t, sr.Ended(), "lettermint.send")
+		is.Equal(t, codes.Error, span.Status().Code)
+		is.Equal(t, "invalid recipient", span.Status().Description)
+	})
 
 	t.Run("returns no error on 202 with a message ID", func(t *testing.T) {
 		sender, rec := newSender(t, accepted)
@@ -591,45 +440,6 @@ func TestNewSender(t *testing.T) {
 			lettermint.NewSender(test.opts)
 		})
 	}
-
-	names := []struct {
-		name     string
-		opts     lettermint.NewSenderOptions
-		expected string
-	}{
-		{
-			name:     "panics on a configured reply-to name without its address",
-			opts:     lettermint.NewSenderOptions{ReplyToEmailName: "Supporter"},
-			expected: `ReplyToEmailAddress has a display name "Supporter" but no email address`,
-		},
-		{
-			name:     "panics on a configured transactional name without its address",
-			opts:     lettermint.NewSenderOptions{TransactionalEmailName: "Transactionaler"},
-			expected: `TransactionalEmailAddress has a display name "Transactionaler" but no email address`,
-		},
-	}
-
-	for _, test := range names {
-		t.Run(test.name, func(t *testing.T) {
-			defer func() {
-				r := recover()
-				is.True(t, r != nil, "NewSender did not panic")
-
-				message, ok := r.(string)
-				is.True(t, ok, "panic value is not a string")
-				is.Equal(t, test.expected, message)
-			}()
-
-			lettermint.NewSender(test.opts)
-		})
-	}
-
-	t.Run("does not panic on ordinary configured email addresses", func(t *testing.T) {
-		lettermint.NewSender(lettermint.NewSenderOptions{
-			ReplyToEmailAddress:       "support@localhost",
-			TransactionalEmailAddress: "transactional@[192.168.1.1]",
-		})
-	})
 }
 
 // TestLiveSendTransactional sends through Lettermint for real, with the key and the recipient of the

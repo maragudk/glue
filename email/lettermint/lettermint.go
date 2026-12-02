@@ -23,23 +23,20 @@ import (
 	"maragu.dev/errors"
 
 	"maragu.dev/glue/email"
-	"maragu.dev/glue/email/internal/compose"
+	"maragu.dev/glue/email/internal"
 	"maragu.dev/glue/model"
 )
 
 // Sender can send transactional emails through Lettermint, on the project's default route.
 // See https://lettermint.co/docs/api-reference/introduction
 type Sender struct {
-	appName           string
-	baseURL           string
 	client            *http.Client
-	emails            fs.FS
+	composer          internal.Composer
 	endpointURL       string
 	key               string
 	log               *slog.Logger
-	replyTo           compose.NameAndEmail
 	tracer            trace.Tracer
-	transactionalFrom compose.NameAndEmail
+	transactionalFrom internal.NameAndEmail
 }
 
 // NewSenderOptions for [NewSender].
@@ -70,8 +67,6 @@ func NewSender(opts NewSenderOptions) *Sender {
 	}
 
 	return &Sender{
-		appName: strings.TrimSpace(opts.AppName),
-		baseURL: strings.TrimSuffix(opts.BaseURL, "/"),
 		client: &http.Client{
 			// A redirect is not followed, so it fails the send: following it would turn the POST into a
 			// GET without the email, and hand the token to whatever host the redirect names.
@@ -80,13 +75,17 @@ func NewSender(opts NewSenderOptions) *Sender {
 			},
 			Timeout: 3 * time.Second,
 		},
-		emails:            opts.Emails,
+		composer: internal.Composer{
+			AppName: strings.TrimSpace(opts.AppName),
+			BaseURL: strings.TrimSuffix(opts.BaseURL, "/"),
+			Emails:  opts.Emails,
+			ReplyTo: internal.MustAddress("ReplyToEmailAddress", opts.ReplyToEmailName, opts.ReplyToEmailAddress),
+		},
 		endpointURL:       strings.TrimSuffix(opts.EndpointURL, "/"),
 		key:               opts.Key,
 		log:               opts.Log,
-		replyTo:           compose.MustAddress("ReplyToEmailAddress", opts.ReplyToEmailName, opts.ReplyToEmailAddress),
 		tracer:            otel.Tracer("maragu.dev/glue/email/lettermint"),
-		transactionalFrom: compose.MustAddress("TransactionalEmailAddress", opts.TransactionalEmailName, opts.TransactionalEmailAddress),
+		transactionalFrom: internal.MustAddress("TransactionalEmailAddress", opts.TransactionalEmailName, opts.TransactionalEmailAddress),
 	}
 }
 
@@ -104,49 +103,19 @@ func (s *Sender) SendTransactional(ctx context.Context, opts email.SendOptions) 
 	)
 	defer span.End()
 
-	if opts.Template == "" {
-		panic("no email template given")
-	}
-
-	// An address can be made hostile from outside, so a refused one is an error. Leaving one out
-	// altogether cannot, so it is a mistake here and panics.
-	to, err := compose.Address(opts.ToName, opts.To)
+	e, err := s.composer.Compose(span, opts)
 	if err != nil {
-		span.RecordError(err)
-		span.SetStatus(codes.Error, "invalid recipient")
-		return errors.Wrap(err, "error creating recipient")
+		return err
 	}
-	if to == "" {
-		panic("no recipient email address given")
-	}
-
-	compose.MustHaveAddress("the reply-to", opts.ReplyToName, opts.ReplyTo)
-
-	replyTo, err := compose.Address(opts.ReplyToName, opts.ReplyTo)
-	if err != nil {
-		span.RecordError(err)
-		span.SetStatus(codes.Error, "invalid reply-to")
-		return errors.Wrap(err, "error creating reply-to")
-	}
-	if replyTo == "" {
-		replyTo = s.replyTo
-	}
-
-	// Copied, so the always-included keywords below stay out of the given map.
-	keywords := model.Keywords{}
-	maps.Copy(keywords, opts.Keywords)
-	keywords["appName"] = s.appName
-	keywords["baseURL"] = s.baseURL
-	keywords["name"] = opts.ToName
 
 	body := requestBody{
 		From:    s.transactionalFrom,
-		To:      []compose.NameAndEmail{to},
+		To:      []internal.NameAndEmail{e.To},
 		Subject: opts.Subject,
-		HTML:    compose.HTML(s.emails, opts.Template, opts.Preheader, keywords),
+		HTML:    e.HTML,
 	}
-	if replyTo != "" {
-		body.ReplyTo = []compose.NameAndEmail{replyTo}
+	if e.ReplyTo != "" {
+		body.ReplyTo = []internal.NameAndEmail{e.ReplyTo}
 	}
 
 	return s.sendRequest(ctx, span, body)
@@ -156,11 +125,11 @@ func (s *Sender) SendTransactional(ctx context.Context, opts email.SendOptions) 
 // sends the email, with its own tracking settings.
 // See https://lettermint.co/docs/api-reference/introduction
 type requestBody struct {
-	From compose.NameAndEmail   `json:"from"`
-	To   []compose.NameAndEmail `json:"to"`
+	From internal.NameAndEmail   `json:"from"`
+	To   []internal.NameAndEmail `json:"to"`
 
 	// ReplyTo is the only field here an email can do without.
-	ReplyTo []compose.NameAndEmail `json:"reply_to,omitempty"`
+	ReplyTo []internal.NameAndEmail `json:"reply_to,omitempty"`
 
 	Subject string `json:"subject"`
 	HTML    string `json:"html"`

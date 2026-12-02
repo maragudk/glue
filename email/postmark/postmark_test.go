@@ -11,11 +11,12 @@ import (
 	"testing"
 
 	"github.com/go-chi/chi/v5"
+	"go.opentelemetry.io/otel/codes"
 	"maragu.dev/is"
 
 	"maragu.dev/glue/email"
 	"maragu.dev/glue/email/postmark"
-	"maragu.dev/glue/model"
+	"maragu.dev/glue/oteltest"
 )
 
 func TestSender_SendTransactional(t *testing.T) {
@@ -50,7 +51,7 @@ func TestSender_SendTransactional(t *testing.T) {
 		is.NotError(t, err)
 	})
 
-	t.Run("sends the configured from and reply-to on the transactional message stream", func(t *testing.T) {
+	t.Run("sends the configured from, the recipient, and the configured reply-to on the transactional message stream", func(t *testing.T) {
 		sender, rec := newSender(t, nil)
 
 		err := sender.SendTransactional(t.Context(), newSendOptions())
@@ -58,38 +59,10 @@ func TestSender_SendTransactional(t *testing.T) {
 
 		body := rec.get()
 		is.Equal(t, `"Transactionaler" <transactional@example.com>`, body.From)
+		is.Equal(t, `"You" <you@example.com>`, body.To)
 		is.Equal(t, `"Supporter" <support@example.com>`, body.ReplyTo)
 		is.Equal(t, "Hi", body.Subject)
 		is.Equal(t, "outbound", body.MessageStream)
-	})
-
-	t.Run("lowercases the recipient email address", func(t *testing.T) {
-		sender, rec := newSender(t, nil)
-
-		opts := newSendOptions()
-		opts.To = "YOU@Example.COM"
-
-		err := sender.SendTransactional(t.Context(), opts)
-		is.NotError(t, err)
-
-		is.Equal(t, `"You" <you@example.com>`, rec.get().To)
-	})
-
-	// The keywords and the preheader go in, and the layout and the email under them stay markup, or
-	// every email would arrive as a page of angle brackets.
-	t.Run("replaces keywords in the email and leaves its markup alone", func(t *testing.T) {
-		sender, rec := newSender(t, nil)
-
-		opts := newSendOptions()
-		opts.Keywords = model.Keywords{"title": "Hello", "content": "World"}
-
-		err := sender.SendTransactional(t.Context(), opts)
-		is.NotError(t, err)
-
-		body := rec.get().HtmlBody
-		is.True(t, strings.Contains(body, "<h1>Hello</h1>"), "title keyword was not replaced")
-		is.True(t, strings.Contains(body, "<p>World</p>"), "content keyword was not replaced")
-		is.True(t, strings.Contains(body, `<span class="preheader">Hey there.</span>`), "preheader was not replaced")
 	})
 
 	// The sender fills in these three itself, from what it and the send were given, and the templates
@@ -110,98 +83,21 @@ func TestSender_SendTransactional(t *testing.T) {
 		is.True(t, strings.Contains(body, `href="http://localhost:1234"`), "baseURL keyword was not replaced")
 	})
 
-	t.Run("leaves the given keywords alone", func(t *testing.T) {
-		sender, _ := newSender(t, nil)
-
-		opts := newSendOptions()
-		opts.Keywords = model.Keywords{"title": "Hello"}
-
-		err := sender.SendTransactional(t.Context(), opts)
-		is.NotError(t, err)
-
-		is.Equal(t, 1, len(opts.Keywords))
-		is.Equal(t, "Hello", opts.Keywords["title"])
-	})
-
-	// Nothing an address can be made to say from outside produces any of these, so each one is a
-	// mistake in the code that called, and panics rather than failing the send.
-	panics := []struct {
-		name     string
-		adjust   func(opts *email.SendOptions)
-		expected string
-	}{
-		{
-			name:     "panics without a template",
-			adjust:   func(opts *email.SendOptions) { opts.Template = "" },
-			expected: "no email template given",
-		},
-		{
-			name: "panics without a recipient email address",
-			adjust: func(opts *email.SendOptions) {
-				opts.To = " "
-				opts.ToName = ""
-			},
-			expected: "no recipient email address given",
-		},
-		{
-			name:     "panics on a recipient name without an address",
-			adjust:   func(opts *email.SendOptions) { opts.To = "" },
-			expected: "no recipient email address given",
-		},
-		{
-			// Falling back to the configured reply-to here would answer a name with somebody else's
-			// address.
-			name:     "panics on a reply-to name without an address",
-			adjust:   func(opts *email.SendOptions) { opts.ReplyToName = "Someone" },
-			expected: `the reply-to has a display name "Someone" but no email address`,
-		},
-	}
-
-	for _, test := range panics {
-		t.Run(test.name, func(t *testing.T) {
-			sender, rec := newSender(t, nil)
-
-			opts := newSendOptions()
-			test.adjust(&opts)
-
-			defer func() {
-				r := recover()
-				is.True(t, r != nil, "SendTransactional did not panic")
-
-				message, ok := r.(string)
-				is.True(t, ok, "panic value is not a string")
-				is.Equal(t, test.expected, message)
-
-				is.Equal(t, 0, rec.requests())
-			}()
-
-			_ = sender.SendTransactional(t.Context(), opts)
-		})
-	}
-
-	t.Run("sends the given reply-to instead of the configured one, lowercased", func(t *testing.T) {
+	// The sender checks the options with the rules it shares with the other senders, tested with them.
+	t.Run("panics on a reply-to name without an address, before sending anything", func(t *testing.T) {
 		sender, rec := newSender(t, nil)
 
 		opts := newSendOptions()
-		opts.ReplyTo = "Someone@Example.com"
 		opts.ReplyToName = "Someone"
 
-		err := sender.SendTransactional(t.Context(), opts)
-		is.NotError(t, err)
+		defer func() {
+			r := recover()
+			is.True(t, r != nil, "SendTransactional did not panic")
+			is.Equal(t, `the reply-to has a display name "Someone" but no email address`, r)
+			is.Equal(t, 0, rec.requests())
+		}()
 
-		is.Equal(t, `"Someone" <someone@example.com>`, rec.get().ReplyTo)
-	})
-
-	t.Run("sends the given reply-to without a name", func(t *testing.T) {
-		sender, rec := newSender(t, nil)
-
-		opts := newSendOptions()
-		opts.ReplyTo = "someone@example.com"
-
-		err := sender.SendTransactional(t.Context(), opts)
-		is.NotError(t, err)
-
-		is.Equal(t, `<someone@example.com>`, rec.get().ReplyTo)
+		_ = sender.SendTransactional(t.Context(), opts)
 	})
 
 	t.Run("leaves out the reply-to when neither the sender nor the send has one", func(t *testing.T) {
@@ -222,34 +118,9 @@ func TestSender_SendTransactional(t *testing.T) {
 		is.True(t, !found, "a reply-to was sent")
 	})
 
-	// An address can be made hostile by whoever supplies it, so a refused one fails the send and does
-	// not panic: panicking would hand anyone who can influence an address a way to stop the process.
-	t.Run("returns error on a reply-to address that would change the structure of the header", func(t *testing.T) {
-		sender, rec := newSender(t, nil)
+	t.Run("returns error on a recipient address that would change the structure of the header, and records it on the span", func(t *testing.T) {
+		sr := oteltest.NewSpanRecorder(t)
 
-		opts := newSendOptions()
-		opts.ReplyTo = "someone@example.com>, <evil@example.com"
-
-		err := sender.SendTransactional(t.Context(), opts)
-		is.True(t, err != nil, "address was not rejected")
-		is.Equal(t, `error creating reply-to: email address contains '>', which would change the structure of the header`, err.Error())
-
-		is.Equal(t, 0, rec.requests())
-	})
-
-	t.Run("encodes a non-ASCII recipient name as an encoded-word", func(t *testing.T) {
-		sender, rec := newSender(t, nil)
-
-		opts := newSendOptions()
-		opts.ToName = "Søren"
-
-		err := sender.SendTransactional(t.Context(), opts)
-		is.NotError(t, err)
-
-		is.Equal(t, `=?utf-8?b?U8O4cmVu?= <you@example.com>`, rec.get().To)
-	})
-
-	t.Run("returns error on a recipient address that would change the structure of the header", func(t *testing.T) {
 		sender, rec := newSender(t, nil)
 
 		opts := newSendOptions()
@@ -261,6 +132,12 @@ func TestSender_SendTransactional(t *testing.T) {
 
 		// The address is refused before anything reaches Postmark.
 		is.Equal(t, 0, rec.requests())
+
+		spans := sr.Ended()
+		is.Equal(t, 1, len(spans))
+		is.Equal(t, "postmark.send", spans[0].Name())
+		is.Equal(t, codes.Error, spans[0].Status().Code)
+		is.Equal(t, "invalid recipient", spans[0].Status().Description)
 	})
 }
 
@@ -298,29 +175,6 @@ func TestNewSender(t *testing.T) {
 			postmark.NewSender(test.opts)
 		})
 	}
-
-	// The second entry point for the name-without-address rule: without it the sender would be built
-	// with the name dropped and no reply-to at all. Nothing went wrong further down to carry up here,
-	// so this one panics with a message rather than an error.
-	t.Run("panics on a configured name without its address", func(t *testing.T) {
-		defer func() {
-			r := recover()
-			is.True(t, r != nil, "NewSender did not panic")
-
-			message, ok := r.(string)
-			is.True(t, ok, "panic value is not a string")
-			is.Equal(t, `ReplyToEmailAddress has a display name "Supporter" but no email address`, message)
-		}()
-
-		postmark.NewSender(postmark.NewSenderOptions{ReplyToEmailName: "Supporter"})
-	})
-
-	t.Run("does not panic on ordinary configured email addresses", func(t *testing.T) {
-		postmark.NewSender(postmark.NewSenderOptions{
-			ReplyToEmailAddress:       "support@localhost",
-			TransactionalEmailAddress: "transactional@[192.168.1.1]",
-		})
-	})
 }
 
 // requestBody sent to the Postmark API.

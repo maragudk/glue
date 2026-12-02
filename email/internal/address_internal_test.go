@@ -1,4 +1,4 @@
-package compose_test
+package internal
 
 import (
 	"net/mail"
@@ -7,7 +7,6 @@ import (
 
 	"maragu.dev/is"
 
-	"maragu.dev/glue/email/internal/compose"
 	"maragu.dev/glue/model"
 )
 
@@ -68,7 +67,7 @@ func TestAddress(t *testing.T) {
 
 	for _, test := range names {
 		t.Run(test.name, func(t *testing.T) {
-			combo, err := compose.Address(test.displayName, "you@example.com")
+			combo, err := address(test.displayName, "you@example.com")
 			is.NotError(t, err)
 			is.Equal(t, test.expected, combo)
 
@@ -85,15 +84,15 @@ func TestAddress(t *testing.T) {
 	}
 
 	t.Run("lowercases and trims the address", func(t *testing.T) {
-		combo, err := compose.Address("You", " YOU@Example.COM ")
+		combo, err := address("You", " YOU@Example.COM ")
 		is.NotError(t, err)
 		is.Equal(t, `"You" <you@example.com>`, combo)
 	})
 
 	// An empty combo is what tells a field to leave the address out, so the name goes with it.
 	t.Run("returns an empty combo for an empty or blank address, name and all", func(t *testing.T) {
-		for _, address := range []model.EmailAddress{"", " "} {
-			combo, err := compose.Address("You", address)
+		for _, email := range []model.EmailAddress{"", " "} {
+			combo, err := address("You", email)
 			is.NotError(t, err)
 			is.Equal(t, "", combo)
 		}
@@ -151,7 +150,7 @@ func TestAddress(t *testing.T) {
 
 	for _, test := range rejected {
 		t.Run(test.name, func(t *testing.T) {
-			combo, err := compose.Address("You", test.address)
+			combo, err := address("You", test.address)
 			is.True(t, err != nil, "address was not rejected")
 			is.Equal(t, test.expected, err.Error())
 			is.Equal(t, "", combo)
@@ -198,7 +197,7 @@ func TestAddress(t *testing.T) {
 
 	for _, test := range accepted {
 		t.Run(test.name, func(t *testing.T) {
-			combo, err := compose.Address("You", test.address)
+			combo, err := address("You", test.address)
 			is.NotError(t, err)
 			is.Equal(t, test.expected, combo)
 
@@ -225,7 +224,7 @@ func TestMustAddress(t *testing.T) {
 			is.Equal(t, `error creating name and email for SomeOption: email address contains ',', which would change the structure of the header`, err.Error())
 		}()
 
-		compose.MustAddress("SomeOption", "", "you@example.com,evil@example.com")
+		MustAddress("SomeOption", "", "you@example.com,evil@example.com")
 	})
 
 	t.Run("panics on a name without its address", func(t *testing.T) {
@@ -238,15 +237,15 @@ func TestMustAddress(t *testing.T) {
 			is.Equal(t, `SomeOption has a display name "You" but no email address`, message)
 		}()
 
-		compose.MustAddress("SomeOption", "You", "")
+		MustAddress("SomeOption", "You", "")
 	})
 
 	t.Run("returns the combo for an ordinary address", func(t *testing.T) {
-		is.Equal(t, `"You" <you@example.com>`, compose.MustAddress("SomeOption", "You", "You@Example.com"))
+		is.Equal(t, `"You" <you@example.com>`, MustAddress("SomeOption", "You", "You@Example.com"))
 	})
 
 	t.Run("returns an empty combo for no address and no name", func(t *testing.T) {
-		is.Equal(t, "", compose.MustAddress("SomeOption", "", ""))
+		is.Equal(t, "", MustAddress("SomeOption", "", ""))
 	})
 }
 
@@ -254,18 +253,18 @@ func TestMustHaveAddress(t *testing.T) {
 	t.Run("panics on a name with a blank address", func(t *testing.T) {
 		defer func() {
 			r := recover()
-			is.True(t, r != nil, "MustHaveAddress did not panic")
+			is.True(t, r != nil, "mustHaveAddress did not panic")
 
 			message, ok := r.(string)
 			is.True(t, ok, "panic value is not a string")
 			is.Equal(t, `the reply-to has a display name "Someone" but no email address`, message)
 		}()
 
-		compose.MustHaveAddress("the reply-to", "Someone", " ")
+		mustHaveAddress("the reply-to", "Someone", " ")
 	})
 
 	t.Run("does not panic on an address without a name, or on neither", func(t *testing.T) {
-		compose.MustHaveAddress("the reply-to", "", "someone@example.com")
-		compose.MustHaveAddress("the reply-to", "", "")
+		mustHaveAddress("the reply-to", "", "someone@example.com")
+		mustHaveAddress("the reply-to", "", "")
 	})
 }

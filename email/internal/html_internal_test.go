@@ -1,4 +1,4 @@
-package compose_test
+package internal
 
 import (
 	"os"
@@ -7,17 +7,16 @@ import (
 
 	"maragu.dev/is"
 
-	"maragu.dev/glue/email/internal/compose"
 	"maragu.dev/glue/model"
 )
 
 func TestHTML(t *testing.T) {
-	emails := os.DirFS("../../emails")
+	emails := os.DirFS("../emails")
 
 	// The keywords and the preheader go in, and the layout and the email under them stay markup, or
 	// every email would arrive as a page of angle brackets.
 	t.Run("replaces keywords in the email and leaves its markup alone", func(t *testing.T) {
-		body := compose.HTML(emails, "generic", "Hey there.", model.Keywords{"title": "Hello", "content": "World"})
+		body := renderHTML(emails, "generic", "Hey there.", model.Keywords{"title": "Hello", "content": "World"})
 
 		is.True(t, strings.Contains(body, "<h1>Hello</h1>"), "title keyword was not replaced")
 		is.True(t, strings.Contains(body, "<p>World</p>"), "content keyword was not replaced")
@@ -48,7 +47,7 @@ func TestHTML(t *testing.T) {
 
 	for _, test := range substituted {
 		t.Run(test.name, func(t *testing.T) {
-			body := compose.HTML(emails, "generic", test.preheader, test.keywords)
+			body := renderHTML(emails, "generic", test.preheader, test.keywords)
 
 			is.True(t, strings.Contains(body, test.expected), "substituted text was not escaped")
 			is.True(t, !strings.Contains(body, "<script>"), "substituted text brought markup into the email")
@@ -59,7 +58,7 @@ func TestHTML(t *testing.T) {
 	// output literally, never expanded, regardless of which other keyword happens to be substituted
 	// first.
 	t.Run("does not reprocess a {{...}} sequence in a substituted value as a template", func(t *testing.T) {
-		body := compose.HTML(emails, "generic", "See {{appName}} for more", model.Keywords{
+		body := renderHTML(emails, "generic", "See {{appName}} for more", model.Keywords{
 			"appName": "Appy",
 			"title":   "About {{content}}",
 			"content": "About {{title}}",
@@ -78,18 +77,18 @@ func TestHTML(t *testing.T) {
 			"content": "About {{title}}",
 		}
 
-		first := compose.HTML(emails, "generic", "Hey there.", keywords)
+		first := renderHTML(emails, "generic", "Hey there.", keywords)
 		is.True(t, strings.Contains(first, "<h1>About {{content}}</h1>"), "title keyword placeholder was expanded")
 		is.True(t, strings.Contains(first, "<p>About {{title}}</p>"), "content keyword placeholder was expanded")
 
 		for range 25 {
-			is.Equal(t, first, compose.HTML(emails, "generic", "Hey there.", keywords))
+			is.Equal(t, first, renderHTML(emails, "generic", "Hey there.", keywords))
 		}
 	})
 
 	// The body is a template in its own right, so its placeholders expand like the layout's do.
 	t.Run("replaces keywords in the email body as well as in the layout", func(t *testing.T) {
-		body := compose.HTML(emails, "new-email-notification", "Hey there.", model.Keywords{
+		body := renderHTML(emails, "new-email-notification", "Hey there.", model.Keywords{
 			"appName": "Appy",
 			"baseURL": "http://localhost:1234",
 			"name":    "You",
@@ -102,9 +101,9 @@ func TestHTML(t *testing.T) {
 
 	t.Run("panics on a template that does not exist", func(t *testing.T) {
 		defer func() {
-			is.True(t, recover() != nil, "HTML did not panic")
+			is.True(t, recover() != nil, "renderHTML did not panic")
 		}()
 
-		compose.HTML(emails, "does-not-exist", "", nil)
+		renderHTML(emails, "does-not-exist", "", nil)
 	})
 }

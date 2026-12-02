@@ -1,4 +1,4 @@
-package compose
+package internal
 
 import (
 	"html/template"
@@ -8,7 +8,7 @@ import (
 	"maragu.dev/glue/model"
 )
 
-// HTML of the email at path in emails, inside the layout.html there, panicking on errors.
+// renderHTML of the email at path in emails, inside the layout.html there, panicking on errors.
 // It also replaces keywords given in the map.
 // The preheader and the keywords are text, and are HTML-escaped where they go into the email, so
 // neither can bring markup of its own into it. The email at path and the layout around it are markup
@@ -19,7 +19,7 @@ import (
 // inside a preheader or keyword value arrives in the output as literal text, not as a placeholder of
 // its own.
 // Email preheader text should be between 40-130 characters long.
-func HTML(emails fs.FS, path, preheader string, keywords model.Keywords) string {
+func renderHTML(emails fs.FS, path, preheader string, keywords model.Keywords) string {
 	emailBody, err := fs.ReadFile(emails, path+".html")
 	if err != nil {
 		panic(err)

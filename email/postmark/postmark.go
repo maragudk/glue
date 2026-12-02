@@ -8,7 +8,6 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
-	"maps"
 	"net/http"
 	"strings"
 	"time"
@@ -21,23 +20,20 @@ import (
 	"maragu.dev/errors"
 
 	"maragu.dev/glue/email"
-	"maragu.dev/glue/email/internal/compose"
+	"maragu.dev/glue/email/internal"
 	"maragu.dev/glue/model"
 )
 
 // Sender can send transactional emails through Postmark.
 // See https://postmarkapp.com/developer
 type Sender struct {
-	appName           string
-	baseURL           string
 	client            *http.Client
-	emails            fs.FS
+	composer          internal.Composer
 	endpointURL       string
 	key               string
 	log               *slog.Logger
-	replyTo           compose.NameAndEmail
 	tracer            trace.Tracer
-	transactionalFrom compose.NameAndEmail
+	transactionalFrom internal.NameAndEmail
 }
 
 type NewSenderOptions struct {
@@ -63,16 +59,18 @@ func NewSender(opts NewSenderOptions) *Sender {
 	}
 
 	return &Sender{
-		appName:           strings.TrimSpace(opts.AppName),
-		baseURL:           strings.TrimSuffix(opts.BaseURL, "/"),
-		client:            &http.Client{Timeout: 3 * time.Second},
-		emails:            opts.Emails,
+		client: &http.Client{Timeout: 3 * time.Second},
+		composer: internal.Composer{
+			AppName: strings.TrimSpace(opts.AppName),
+			BaseURL: strings.TrimSuffix(opts.BaseURL, "/"),
+			Emails:  opts.Emails,
+			ReplyTo: internal.MustAddress("ReplyToEmailAddress", opts.ReplyToEmailName, opts.ReplyToEmailAddress),
+		},
 		endpointURL:       strings.TrimSuffix(opts.EndpointURL, "/"),
 		key:               opts.Key,
 		log:               opts.Log,
-		replyTo:           compose.MustAddress("ReplyToEmailAddress", opts.ReplyToEmailName, opts.ReplyToEmailAddress),
 		tracer:            otel.Tracer("maragu.dev/glue/email/postmark"),
-		transactionalFrom: compose.MustAddress("TransactionalEmailAddress", opts.TransactionalEmailName, opts.TransactionalEmailAddress),
+		transactionalFrom: internal.MustAddress("TransactionalEmailAddress", opts.TransactionalEmailName, opts.TransactionalEmailAddress),
 	}
 }
 
@@ -87,12 +85,12 @@ func (s *Sender) SendTransactional(ctx context.Context, opts email.SendOptions) 
 // See https://postmarkapp.com/developer/user-guide/send-email-with-api
 type requestBody struct {
 	MessageStream string
-	From          compose.NameAndEmail
-	To            compose.NameAndEmail
+	From          internal.NameAndEmail
+	To            internal.NameAndEmail
 
 	// ReplyTo is the only field here an email can do without, and without the tag one that has no
 	// reply-to would go out carrying an empty address.
-	ReplyTo compose.NameAndEmail `json:",omitempty"`
+	ReplyTo internal.NameAndEmail `json:",omitempty"`
 
 	Subject  string
 	TextBody string
@@ -108,48 +106,18 @@ func (s *Sender) send(ctx context.Context, opts email.SendOptions) error {
 	)
 	defer span.End()
 
-	if opts.Template == "" {
-		panic("no email template given")
-	}
-
-	// An address can be made hostile from outside, so a refused one is an error. Leaving one out
-	// altogether cannot, so it is a mistake here and panics.
-	to, err := compose.Address(opts.ToName, opts.To)
+	e, err := s.composer.Compose(span, opts)
 	if err != nil {
-		span.RecordError(err)
-		span.SetStatus(codes.Error, "invalid recipient")
-		return errors.Wrap(err, "error creating recipient")
+		return err
 	}
-	if to == "" {
-		panic("no recipient email address given")
-	}
-
-	compose.MustHaveAddress("the reply-to", opts.ReplyToName, opts.ReplyTo)
-
-	replyTo, err := compose.Address(opts.ReplyToName, opts.ReplyTo)
-	if err != nil {
-		span.RecordError(err)
-		span.SetStatus(codes.Error, "invalid reply-to")
-		return errors.Wrap(err, "error creating reply-to")
-	}
-	if replyTo == "" {
-		replyTo = s.replyTo
-	}
-
-	// Copied, so the always-included keywords below stay out of the given map.
-	keywords := model.Keywords{}
-	maps.Copy(keywords, opts.Keywords)
-	keywords["appName"] = s.appName
-	keywords["baseURL"] = s.baseURL
-	keywords["name"] = opts.ToName
 
 	err = s.sendRequest(ctx, requestBody{
 		MessageStream: "outbound",
 		From:          s.transactionalFrom,
-		ReplyTo:       replyTo,
-		To:            to,
+		ReplyTo:       e.ReplyTo,
+		To:            e.To,
 		Subject:       opts.Subject,
-		HtmlBody:      compose.HTML(s.emails, opts.Template, opts.Preheader, keywords),
+		HtmlBody:      e.HTML,
 	})
 	if err != nil {
 		span.RecordError(err)
