@@ -182,3 +182,72 @@ Keeping to one real send to Markus while still running the full suite several ti
 - An exported error type with the status, code, and message, so apps can tell permanent failures from transient ones without matching strings.
 - Refuse redirects in `postmark.Sender` too.
 - Update the "Transactional emails are sent using postmark" line in `/AGENTS.md`, and record the Lettermint design choices in `/docs/decisions.md`.
+
+## Step 4: Share the send rules, run the live test against a sandbox in CI, and document the sender
+
+**Author:** lettermint-builder-3
+
+### Prompt Context
+
+**Verbatim prompt:** (from the main agent's brief, abridged to its tasks) 1. Replace `email/internal/compose` with a package at `email/internal` itself (package name `internal`), and delete `compose`. Move into it all code the two senders share [...] Neither sender's observable behaviour may change, including panic messages, error strings, and span status descriptions. 2. Turn the live test into a sandbox test that runs in CI [...] whenever `LETTERMINT_KEY` is set and not under `-short`. It skips otherwise. [...] 3. CI: in `/.github/workflows/ci.yml`, give the `test` job `secrets: inherit` and `with: secret-env: LETTERMINT_KEY` [...] 4. Docs [...] 5. Diary. HARD RULE: Real email sends through Lettermint [...] may ONLY go to addresses at `example.com` or `maragu.dk`.
+
+**Interpretation:** Finish the refactor that step 3 left as future work, make the live test safe and useful in CI now that `/email/.env.test` holds a sandbox key, and close the doc items from step 3's future work.
+
+**Inferred intent:** Get the branch to a state where the two senders can't drift apart on the rules they share, and where CI checks the real Lettermint API on every push without any risk of delivering email.
+
+### What I did
+
+**Commits.** `6c30a7a` commits Markus's uncommitted `/AGENTS.md` Memory section and `/.claude/settings.json` as they were. `bb50c0e` moves the shared code, `3a43c16` reworks the live test, `c707cee` wires CI, `6bac893` updates `/AGENTS.md` and `/docs/decisions.md`, and `1c8e968` and `9f942b7` hold the review fixes.
+
+**`email/internal`.** I moved `/email/internal/compose/*` up a level with `git mv` and renamed the package to `internal`. The exported surface is now `NameAndEmail`, `MustAddress`, `Composer` (fields `AppName`, `BaseURL`, `Emails`, `ReplyTo`), `Email` (fields `To`, `ReplyTo`, `HTML`), and `Composer.Compose(span trace.Span, opts email.SendOptions) (Email, error)`. `Address`, `MustHaveAddress`, and `HTML` became the unexported `address`, `mustHaveAddress`, and `renderHTML`, since only `Compose` calls them. Their tests moved into `*_internal_test.go` files. `Compose` is the old per-send preamble, line for line and in the same order. It takes the sender's span so the "invalid recipient" and "invalid reply-to" statuses stay where they were. Each sender now builds a `Composer` in `NewSender` and calls `Compose` first in its send, keeping only its request, response mapping, and span attributes. Before trimming any sender test, I ran the untouched sender test files against the new code, and they passed. Then I moved the shared cases into `/email/internal/internal_test.go`. Each sender keeps one panic case, one refused-address case that also checks its own span's status, a keyword case, and a per-send reply-to case.
+
+**Live test.** `TestLiveSendTransactional` in `/email/lettermint/lettermint_test.go` now uses `letterminttest.NewSender`, whose defaults I changed to `support@mail.maragu.dev` and `support@maragu.dev`. It sends to a fixed `someone@example.com` with to-name "Søren Testersen". `LETTERMINT_TEST_RECIPIENT`, `sendLive`, `checkLiveRecipient`, and `TestCheckLiveRecipient` are gone, and I deleted the `LETTERMINT_TEST_RECIPIENT` line from `/email/.env.test` with `sed -i '' '/^LETTERMINT_TEST_RECIPIENT=/d'`, printing only the redacted key names. The test skips without `LETTERMINT_KEY`, and `requireSandbox` fails it before any send unless the key belongs to a sandbox project.
+
+**Sandbox findings.** A send returns 202 with `{"message_id":"…","status":"pending","sandbox":true,"sandbox_result":"delivered"}`. `status` is still `pending`, the same as a live project, and the simulated outcome is in `sandbox_result`. The sandbox accepts a from address on an unverified domain: `nobody@example.com` came back 202, where the live project had answered 422 in step 3. So the rejected-send subtest now uses a from address without a domain, `nobody`, which the sender renders as `<nobody@>`. That came back 422 with `{"message":"The email part of from must be a valid email address according to RFC 2822.","errors":{"from":[...]}}`, the same validation shape as before. A request with `"sandbox_result":"bogus"` came back 422, "The selected sandbox result is invalid." I made the probes with `curl` from a subshell that sourced `/email/.env.test`, always to `someone@example.com`.
+
+**CI and docs.** The `test` job in `/.github/workflows/ci.yml` gets `secrets: inherit` and `secret-env: LETTERMINT_KEY`. In `/AGENTS.md`, the email line now names both senders, their test helpers, and `email/internal`. `/docs/decisions.md` has two new entries. One covers the sender's choices: plain `net/http`, any 2xx, no suppression case, and refusing redirects, with Postmark left following them. The other covers the sandbox test and its skip.
+
+**Self-review.** Two competing reviewers each ran the old sender tests from `6c30a7a` against the new code, and both found no behaviour change. What they did find, and what I fixed:
+
+- Nothing checked that the key was a sandbox key (both). With a live key, `make test` would send real mail from the real domain. `requireSandbox` now asks for a simulated delivery first. I tried it with `LETTERMINT_KEY=not-a-real-key` and `/email/.env.test` moved aside, and it failed with `LETTERMINT_KEY is not for a sandbox project: got http status code 401 and body {"message":"Provided API token is invalid."}` before any send.
+- The trimming of the app name and base URL was duplicated in both `NewSender`s and tested nowhere (both). It moved into `Compose`, with a test.
+- The order of checks was not pinned (both). Two new cases cover it: an empty template with a hostile recipient panics, and a hostile recipient with a reply-to name but no address returns the error.
+- After trimming, no sender test showed the per-send reply-to reaching the request (one reviewer, proved by mutation). Each sender now has that test.
+- Comments looked outward (both): "for every sender", "a request to a provider", "fails the send" in a package that doesn't send, and "the rules it shares with the other senders" in the sender tests. The `Compose` doc didn't mention the panic on an unreadable template, `MustAddress`'s doc leaned on the unexported `address`, `TestHTML` became `TestRenderHTML`, and the live test didn't say why it skips.
+
+I planted each fault and watched the new tests fail: the reply-to-name check moved before the recipient check, the template check moved after it, each trim removed, a stray `SetStatus` on success, and the configured reply-to swapped in for the composed one in each sender. Then I restored the code. `make lint`, `go test -shuffle on -count=1 ./...` (live test included), and `go test -short -count=1 ./...` pass.
+
+### Why
+
+Two copies of the per-send rules could only stay in step by luck, and they guard against header injection. The sandbox key makes it safe to run the real-API test on every push. Before, it was a manual check that sent real mail.
+
+### What worked
+
+Running the old sender test files, untouched, against the refactor before trimming any of them gave a clean behaviour-preservation check. Both reviewers repeated it independently. A Python plant script that restores the file in a `finally` made the mutation checks quick and left nothing behind.
+
+### What didn't work
+
+- My first plant loop used BSD `sed` with GNU's `0,/re/` address (`sed -i '' '0,/span.RecordError(err)/s/span.RecordError(err)//'`). It silently changed nothing, so that "plant" passed. I redid it in Python, and the test failed with `internal_test.go:211: Expected "1", but got "0" (type int)` / `error was not recorded`.
+- Moving the tests into package `internal` broke the build with `vet: email/internal/address_internal_test.go:95:18: invalid operation: cannot call address (variable of string type model.EmailAddress): model.EmailAddress is not a function`. A loop variable named `address` shadowed the newly unexported function, so I renamed it to `email`.
+- The first sandbox run failed the rejected-send subtest with `send did not fail`, because the sandbox accepts unverified from domains.
+- Asserting the exact message for the `nobody` from address failed. Through the sender, the address goes out as `<nobody@>`, and Lettermint says "The email part of from must…", not the "The from must…" a raw `nobody` got from `curl`. The assertion now checks the 422 and that a message came back, not Lettermint's wording.
+- A `python3 - <<'EOF' … EOF` heredoc that also ran `go test` was refused with "This session is isolated in the worktree …, but this command is too complex to verify that it stays inside the worktree". So was a heredoc appending this diary step that also ran `git`. Writing the script to the scratchpad and running it separately, or using the Edit tool, worked.
+
+### What I learned
+
+Lettermint's sandbox validates the request shape but not domain verification. It reports the simulated outcome in `sandbox_result`, while `status` stays `pending`. Go's `mail.Address.String` renders an address without an `@` as `<nobody@>`.
+
+### What was tricky
+
+Keeping the span status descriptions shared without inventing typed errors. Passing the sender's span into `Compose` was the plainest way. Both reviewers found it reasonable, and one suggested `Compose(ctx, opts)` with `trace.SpanFromContext` instead.
+
+### What warrants review
+
+- `requireSandbox` relies on Lettermint's docs saying a live project rejects `sandbox_result`. Only the sandbox side and an invalid key were tested here, since there is no live key to try. It also sends from unverified `nobody@example.com`, which the live project refused in step 3, so a live project should refuse it on two counts.
+- `letterminttest.NewSender` now defaults to `support@mail.maragu.dev` and `support@maragu.dev`, as the brief asked. Both reviewers would rather keep `example.com` defaults in the public helper, matching `postmarktest`, and have the live test set its own addresses.
+- Every push and PR now makes three real calls to the Lettermint sandbox. A Lettermint outage would fail CI for unrelated changes.
+
+### Future work
+
+- Markus to decide whether `letterminttest` keeps the `maragu.dev` defaults.
+- The idempotency key, the exported error type, and refusing redirects in `postmark.Sender` from step 3 are still open. The other step 3 items are done.
