@@ -25,7 +25,7 @@ func TestHTML(t *testing.T) {
 		is.True(t, strings.HasPrefix(body, "<!DOCTYPE html"), "email is not inside the layout")
 	})
 
-	// The preheader and the keywords are both text a sender hands over, and both are escaped where
+	// The preheader and the keywords are both text, not markup, and both are escaped where
 	// they go into the email, so neither can bring markup of its own into it.
 	substituted := []struct {
 		name      string

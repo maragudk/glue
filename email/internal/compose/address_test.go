@@ -159,7 +159,7 @@ func TestAddress(t *testing.T) {
 	}
 
 	// The check is narrow on purpose: it asks only what the address would do to the header around it,
-	// never whether the address is one a provider can deliver to.
+	// never whether the address is deliverable.
 	accepted := []struct {
 		name     string
 		address  model.EmailAddress

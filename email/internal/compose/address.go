@@ -1,5 +1,5 @@
 // Package compose renders the HTML body of an email and the name-and-address combos for its from,
-// to, and reply-to headers, the same way whichever provider sends it.
+// to, and reply-to headers.
 package compose
 
 import (
@@ -47,8 +47,8 @@ func Address(name string, email model.EmailAddress) (NameAndEmail, error) {
 	return address.String(), nil
 }
 
-// MustAddress as [Address], panicking instead of returning an error, and naming the option the
-// address came from so the panic says which one to fix.
+// MustAddress as [Address], panicking instead of returning an error, with option in the panic so it
+// says which address to fix.
 func MustAddress(option, name string, email model.EmailAddress) NameAndEmail {
 	MustHaveAddress(option, name, email)
 
@@ -62,7 +62,7 @@ func MustAddress(option, name string, email model.EmailAddress) NameAndEmail {
 // MustHaveAddress panics when a display name came without an address to go with it, naming what
 // carried the two so the panic says which one to fix. A name addresses nobody on its own, so the two
 // apart are a mistake where they were chosen, not something an address can be made to do from
-// outside. Left alone, the name would be dropped and the field left out or filled from elsewhere.
+// outside. Left alone, [Address] would drop the name along with the empty address.
 func MustHaveAddress(what, name string, email model.EmailAddress) {
 	if name != "" && email.ToLower() == "" {
 		panic(fmt.Sprintf("%v has a display name %q but no email address", what, name))

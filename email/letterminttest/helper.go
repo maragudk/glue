@@ -11,8 +11,8 @@ import (
 	"maragu.dev/glue/model"
 )
 
-// NewSender for testing, configured from ../.env.test or the environment, with defaults for
-// anything set in neither.
+// NewSender for testing, a [lettermint.Sender] configured from the environment once ../.env.test is
+// loaded into it, with defaults for anything unset. It skips the test under -short.
 func NewSender(t *testing.T) *lettermint.Sender {
 	t.Helper()
 
