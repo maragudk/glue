@@ -27,23 +27,11 @@ import (
 	"maragu.dev/glue/model"
 )
 
-const (
-	marketingMessageStream     = "broadcast"
-	transactionalMessageStream = "outbound"
-)
-
-type emailType int
-
-const (
-	marketing emailType = iota
-	transactional
-)
-
 // nameAndEmail combo, of the form "Name" <email@example.com>, where the name is either a quoted
 // string or an RFC 2047 encoded-word, and is left out entirely when empty.
 type nameAndEmail = string
 
-// Sender can send transactional and marketing emails through Postmark.
+// Sender can send transactional emails through Postmark.
 // See https://postmarkapp.com/developer
 type Sender struct {
 	appName           string
@@ -53,7 +41,6 @@ type Sender struct {
 	endpointURL       string
 	key               string
 	log               *slog.Logger
-	marketingFrom     nameAndEmail
 	replyTo           nameAndEmail
 	tracer            trace.Tracer
 	transactionalFrom nameAndEmail
@@ -66,8 +53,6 @@ type NewSenderOptions struct {
 	Emails                    fs.FS
 	Key                       string
 	Log                       *slog.Logger
-	MarketingEmailAddress     model.EmailAddress
-	MarketingEmailName        string
 	ReplyToEmailAddress       model.EmailAddress
 	ReplyToEmailName          string
 	TransactionalEmailAddress model.EmailAddress
@@ -91,7 +76,6 @@ func NewSender(opts NewSenderOptions) *Sender {
 		endpointURL:       strings.TrimSuffix(opts.EndpointURL, "/"),
 		key:               opts.Key,
 		log:               opts.Log,
-		marketingFrom:     mustCreateNameAndEmail("MarketingEmailAddress", opts.MarketingEmailName, opts.MarketingEmailAddress),
 		replyTo:           mustCreateNameAndEmail("ReplyToEmailAddress", opts.ReplyToEmailName, opts.ReplyToEmailAddress),
 		tracer:            otel.Tracer("maragu.dev/glue/email/postmark"),
 		transactionalFrom: mustCreateNameAndEmail("TransactionalEmailAddress", opts.TransactionalEmailName, opts.TransactionalEmailAddress),
@@ -102,7 +86,7 @@ func NewSender(opts NewSenderOptions) *Sender {
 // An empty ReplyTo in the options falls back to ReplyToEmailAddress in [NewSenderOptions], and with
 // neither of them the email goes out with no reply-to, so replies go to the from address.
 func (s *Sender) SendTransactional(ctx context.Context, opts email.SendOptions) error {
-	return s.send(ctx, transactional, opts)
+	return s.send(ctx, opts)
 }
 
 // requestBody used in [Sender.send].
@@ -121,33 +105,14 @@ type requestBody struct {
 	HtmlBody string
 }
 
-func (s *Sender) send(ctx context.Context, typ emailType, opts email.SendOptions) error {
-	var emailTypeStr string
-	switch typ {
-	case marketing:
-		emailTypeStr = "marketing"
-	case transactional:
-		emailTypeStr = "transactional"
-	}
-
+func (s *Sender) send(ctx context.Context, opts email.SendOptions) error {
 	ctx, span := s.operationTracerStart(ctx, "postmark.send",
 		trace.WithAttributes(
-			attribute.String("email.type", emailTypeStr),
+			attribute.String("email.type", "transactional"),
 			attribute.String("email.template", opts.Template),
 		),
 	)
 	defer span.End()
-
-	var messageStream string
-	var from nameAndEmail
-	switch typ {
-	case marketing:
-		from = s.marketingFrom
-		messageStream = marketingMessageStream
-	case transactional:
-		from = s.transactionalFrom
-		messageStream = transactionalMessageStream
-	}
 
 	if opts.Template == "" {
 		panic("no email template given")
@@ -185,8 +150,8 @@ func (s *Sender) send(ctx context.Context, typ emailType, opts email.SendOptions
 	keywords["name"] = opts.ToName
 
 	err = s.sendRequest(ctx, requestBody{
-		MessageStream: messageStream,
-		From:          from,
+		MessageStream: "outbound",
+		From:          s.transactionalFrom,
 		ReplyTo:       replyTo,
 		To:            to,
 		Subject:       opts.Subject,
@@ -401,20 +366,8 @@ func getEmail(emails fs.FS, path, preheader string, keywords model.Keywords) str
 
 	email := strings.ReplaceAll(string(layout), "{{body}}", string(emailBody))
 
-	var unsubscribe string
-	if _, ok := keywords["unsubscribe"]; ok {
-		unsubscribe = "{{{ pm:unsubscribe }}}"
-	}
-
-	oldnew := []string{
-		"{{preheader}}", template.HTMLEscapeString(preheader),
-		"{{unsubscribe}}", unsubscribe,
-	}
+	oldnew := []string{"{{preheader}}", template.HTMLEscapeString(preheader)}
 	for keyword, replacement := range keywords {
-		// Already handled above, and by its dedicated condition rather than its value.
-		if keyword == "unsubscribe" {
-			continue
-		}
 		oldnew = append(oldnew, "{{"+keyword+"}}", template.HTMLEscapeString(replacement))
 	}
 

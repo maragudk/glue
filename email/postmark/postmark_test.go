@@ -174,40 +174,6 @@ func TestSender_SendTransactional(t *testing.T) {
 		}
 	})
 
-	// Whether the unsubscribe placeholder resolves to Postmark's own substitution tag or to nothing
-	// turns on the presence of the "unsubscribe" key alone, never its value.
-	unsubscribe := []struct {
-		name     string
-		keywords model.Keywords
-		expected string
-	}{
-		{
-			name:     "renders the Postmark unsubscribe tag when the keyword is present",
-			keywords: model.Keywords{"unsubscribe": "anything"},
-			expected: `<p class="f-fallback sub align-center">{{{ pm:unsubscribe }}}</p>`,
-		},
-		{
-			name:     "renders nothing when the keyword is absent",
-			keywords: nil,
-			expected: `<p class="f-fallback sub align-center"></p>`,
-		},
-	}
-
-	for _, test := range unsubscribe {
-		t.Run(test.name, func(t *testing.T) {
-			sender, rec := newSender(t, nil)
-
-			opts := newSendOptions()
-			opts.Keywords = test.keywords
-
-			err := sender.SendTransactional(t.Context(), opts)
-			is.NotError(t, err)
-
-			body := rec.get().HtmlBody
-			is.True(t, strings.Contains(body, test.expected), "unsubscribe placeholder did not render as expected")
-		})
-	}
-
 	// The sender fills in these three itself, from what it and the send were given, and the templates
 	// under emails use them.
 	t.Run("replaces the always-included keywords in the email", func(t *testing.T) {
@@ -586,11 +552,6 @@ func TestNewSender(t *testing.T) {
 		expected string
 	}{
 		{
-			name:     "names the marketing address in the panic",
-			opts:     postmark.NewSenderOptions{MarketingEmailAddress: "marketing@example.com,evil@example.com"},
-			expected: `error creating name and email for MarketingEmailAddress: email address contains ',', which would change the structure of the header`,
-		},
-		{
 			name:     "names the reply-to address in the panic",
 			opts:     postmark.NewSenderOptions{ReplyToEmailAddress: "support@example.com>, <evil@example.com"},
 			expected: `error creating name and email for ReplyToEmailAddress: email address contains '>', which would change the structure of the header`,
@@ -636,7 +597,6 @@ func TestNewSender(t *testing.T) {
 
 	t.Run("does not panic on ordinary configured email addresses", func(t *testing.T) {
 		postmark.NewSender(postmark.NewSenderOptions{
-			MarketingEmailAddress:     "marketing@example.com",
 			ReplyToEmailAddress:       "support@localhost",
 			TransactionalEmailAddress: "transactional@[192.168.1.1]",
 		})
@@ -739,8 +699,6 @@ func newSender(t *testing.T, h http.HandlerFunc) (*postmark.Sender, *recorder) {
 		Emails:                    os.DirFS("../emails"),
 		EndpointURL:               endpointURL,
 		Key:                       "123abc",
-		MarketingEmailAddress:     "marketing@example.com",
-		MarketingEmailName:        "Marketer",
 		ReplyToEmailAddress:       "support@example.com",
 		ReplyToEmailName:          "Supporter",
 		TransactionalEmailAddress: "transactional@example.com",
