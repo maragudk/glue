@@ -82,13 +82,13 @@ Alternatives considered:
 
 Decision: plain `net/http`, any 2xx is a sent email, no suppression case, and redirects are refused with `http.ErrUseLastResponse`, so a 3xx fails the send like any other non-2xx status. The `postmark` sender still follows redirects. Markus left it that way on purpose: Postmark's API does not redirect sends, so the risk is low, and changing it was outside this work.
 
-## 2026-12-02: The live Lettermint test runs against a sandbox project in CI, and skips without a key
+## 2026-12-02: The live Lettermint test runs against a sandbox project and fails without a key
 
 `TestLiveSendTransactional` sends through the real Lettermint API, which is the only way to check what the API accepts and how it refuses. A test that sends real email can't run on every `make test` and CI run, and the project rule is that a test only skips under `-short`.
 
 Alternatives considered:
 
 - An opt-in build tag or variable: the test would almost never run, and CI would never exercise the real API.
-- Failing without the key: the shared CI workflow leaves secrets unset for pull requests from forks, so every fork PR would fail.
+- Skipping without the key, so pull requests from forks, which get no secrets, would pass: rejected, because a skipped test looks like a passing one and a missing key would silently turn the check off.
 
-Decision: the test runs whenever `LETTERMINT_KEY` is set, with the key of a Lettermint sandbox project, which accepts sends and simulates the outcome without delivering. It skips without the key, a deliberate exception to the skip rule so fork PRs pass. Before any send, it asks for a simulated delivery, which only a sandbox project accepts, and fails if the key is not a sandbox key. Every recipient is a fixed `example.com` address.
+Decision: the test runs whenever `LETTERMINT_KEY` is set, with the key of a Lettermint sandbox project, which accepts sends and simulates the outcome without delivering. It fails without the key, with a message that says so, and skips only under `-short`. Before any send, it asks for a simulated delivery, which only a sandbox project accepts, and fails if the key is not a sandbox key. Every recipient is a fixed `example.com` address.

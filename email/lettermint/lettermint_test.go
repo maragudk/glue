@@ -20,6 +20,7 @@ import (
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	semconv "go.opentelemetry.io/otel/semconv/v1.43.0"
 	"go.opentelemetry.io/otel/trace"
+	"maragu.dev/env"
 	"maragu.dev/is"
 
 	"maragu.dev/glue/email"
@@ -457,15 +458,20 @@ func TestNewSender(t *testing.T) {
 // project from email/.env.test or the environment. A sandbox project accepts a send and simulates the
 // outcome without delivering, and [requireSandbox] fails the test before any send when the key is not
 // for one. Every recipient is a fixed example.com address.
-// It skips without LETTERMINT_KEY, unlike a test missing anything else, because CI leaves the key unset
-// for pull requests from forks, which get no secrets.
+// The from and reply-to addresses are those of TRANSACTIONAL_EMAIL_ADDRESS and REPLY_TO_EMAIL_ADDRESS,
+// defaulting to support@mail.maragu.dev and support@maragu.dev, so the test needs only the key.
+// It fails without LETTERMINT_KEY, and skips only under -short.
 // The name shares no prefix with the other tests, so running those by name never sends an email.
 func TestLiveSendTransactional(t *testing.T) {
+	// The environment file is loaded after this, so the addresses in it win over these defaults.
+	t.Setenv("TRANSACTIONAL_EMAIL_ADDRESS", env.GetStringOrDefault("TRANSACTIONAL_EMAIL_ADDRESS", "support@mail.maragu.dev"))
+	t.Setenv("REPLY_TO_EMAIL_ADDRESS", env.GetStringOrDefault("REPLY_TO_EMAIL_ADDRESS", "support@maragu.dev"))
+
 	sender := letterminttest.NewSender(t)
 
 	key := os.Getenv("LETTERMINT_KEY")
 	if key == "" {
-		t.Skip("set LETTERMINT_KEY to a sandbox project's key to send through Lettermint")
+		t.Fatal("LETTERMINT_KEY is not set, set it to a sandbox project's key to send through Lettermint")
 	}
 
 	requireSandbox(t, key)
