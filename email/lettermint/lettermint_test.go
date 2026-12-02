@@ -4,13 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"log/slog"
 	"maps"
 	"net/http"
 	"net/http/httptest"
-	"net/mail"
 	"os"
 	"slices"
 	"strings"
@@ -442,118 +440,63 @@ func TestNewSender(t *testing.T) {
 	}
 }
 
-// TestLiveSendTransactional sends through Lettermint for real, with the key and the recipient of the
-// one delivered email from email/.env.test or the environment. Every send goes through [sendLive],
-// which refuses a recipient outside example.com and maragu.dk before anything reaches Lettermint.
+// TestLiveSendTransactional sends through the Lettermint API for real, with the key from
+// email/.env.test or the environment. Run it with the key of a sandbox project, which accepts a send
+// and simulates the outcome without delivering. It skips without LETTERMINT_KEY, and every recipient
+// is a fixed example.com address.
 // The name shares no prefix with the other tests, so running those by name never sends an email.
 func TestLiveSendTransactional(t *testing.T) {
 	sender := letterminttest.NewSender(t)
 
-	if os.Getenv("LETTERMINT_KEY") == "" || os.Getenv("LETTERMINT_TEST_RECIPIENT") == "" {
-		t.Skip("set LETTERMINT_KEY and LETTERMINT_TEST_RECIPIENT to send through Lettermint")
+	if os.Getenv("LETTERMINT_KEY") == "" {
+		t.Skip("set LETTERMINT_KEY to send through Lettermint")
 	}
 
-	// A real email to a person's inbox, to check by eye that the names and the email render.
-	t.Run("sends an email with non-ASCII display names to a real recipient", func(t *testing.T) {
+	t.Run("sends an email with a non-ASCII display name", func(t *testing.T) {
 		sr := oteltest.NewSpanRecorder(t)
 
-		replyTo := os.Getenv("REPLY_TO_EMAIL_ADDRESS")
-		if replyTo == "" {
-			replyTo = "support@example.com"
-		}
-
-		err := sendLive(t, sender, email.SendOptions{
+		err := sender.SendTransactional(t.Context(), email.SendOptions{
 			Keywords: model.Keywords{
 				"title":   "Hej Søren",
-				"content": "This email comes from the glue Lettermint live test. The recipient name should read Søren Testersen, and the reply-to name Maragu Støtte.",
+				"content": "This email comes from the glue Lettermint live test.",
 			},
-			Preheader:   "A test of display names with non-ASCII characters through Lettermint.",
-			ReplyTo:     model.EmailAddress(replyTo),
-			ReplyToName: "Maragu Støtte",
-			Subject:     "glue Lettermint live test",
-			Template:    "generic",
-			To:          model.EmailAddress(os.Getenv("LETTERMINT_TEST_RECIPIENT")),
-			ToName:      "Søren Testersen",
+			Preheader: "A test of display names with non-ASCII characters through Lettermint.",
+			Subject:   "glue Lettermint live test",
+			Template:  "generic",
+			To:        "someone@example.com",
+			ToName:    "Søren Testersen",
 		})
 		is.NotError(t, err)
 
-		t.Log("Message ID:", messageID(t, sr.Ended()))
+		span := findSpan(t, sr.Ended(), "lettermint.send")
+		is.True(t, oteltest.HasAttribute(span.Attributes(), semconv.HTTPResponseStatusCode(http.StatusAccepted)), "response status is not 202")
+		t.Log("Message ID:", messageID(t, span))
 	})
 
-	// Lettermint refuses a from address on a domain the account has not verified, before sending
-	// anything, which shows how a real refusal comes back. The log has the body as it came.
-	t.Run("returns the error from Lettermint for a from address on a domain that is not verified", func(t *testing.T) {
+	// Lettermint refuses a from address without a domain, before sending anything, which shows how a
+	// real refusal comes back. The log has the body as it came.
+	t.Run("returns the error from Lettermint for a from address without a domain", func(t *testing.T) {
 		sender := lettermint.NewSender(lettermint.NewSenderOptions{
 			Emails:                    email.GetTemplates(),
 			Key:                       os.Getenv("LETTERMINT_KEY"),
 			Log:                       slog.New(slog.NewTextHandler(t.Output(), nil)),
-			TransactionalEmailAddress: "nobody@example.com",
+			TransactionalEmailAddress: "nobody",
 		})
 
-		err := sendLive(t, sender, email.SendOptions{
+		err := sender.SendTransactional(t.Context(), email.SendOptions{
 			Subject:  "glue Lettermint live test",
 			Template: "generic",
 			To:       "someone@example.com",
 		})
 		is.True(t, err != nil, "send did not fail")
 		t.Log("Error:", err)
-		is.Equal(t, "error sending email, got http status code 422: The domain 'example.com' is not verified or does not belong to your account.", err.Error())
+
+		// The wording is Lettermint's to change, so only the status and that a message came with it are
+		// checked.
+		message, found := strings.CutPrefix(err.Error(), "error sending email, got http status code 422: ")
+		is.True(t, found, "error is not a 422 with a message")
+		is.True(t, message != "", "error has no message from Lettermint")
 	})
-}
-
-// TestCheckLiveRecipient pins down the guard in [sendLive], since a real email must never reach a
-// domain outside example.com and maragu.dk.
-func TestCheckLiveRecipient(t *testing.T) {
-	t.Run("accepts bare addresses at the live domains, in any case", func(t *testing.T) {
-		for _, address := range []model.EmailAddress{"someone@example.com", "Someone@Example.COM", "markus@maragu.dk"} {
-			is.NotError(t, checkLiveRecipient(address), string(address))
-		}
-	})
-
-	t.Run("refuses anything else", func(t *testing.T) {
-		addresses := []model.EmailAddress{
-			"",
-			"ok@lettermint.dev",
-			"someone@sub.example.com",
-			"someone@example.com.evil.com",
-			"someone@maragu.dk.",
-			"someone@evil.com,markus@maragu.dk",
-			"someone@evil.com>, <markus@maragu.dk",
-			`"Markus" <markus@maragu.dk>`,
-			"markus@maragu.dk\r\nBcc: someone@evil.com",
-		}
-		for _, address := range addresses {
-			is.True(t, checkLiveRecipient(address) != nil, "accepted "+string(address))
-		}
-	})
-}
-
-// sendLive through the given sender, failing the test before anything is sent when
-// [checkLiveRecipient] refuses the recipient.
-func sendLive(t *testing.T, sender *lettermint.Sender, opts email.SendOptions) error {
-	t.Helper()
-
-	if err := checkLiveRecipient(opts.To); err != nil {
-		t.Fatal("refusing to send a real email:", err)
-	}
-
-	return sender.SendTransactional(t.Context(), opts)
-}
-
-// checkLiveRecipient returns an error unless the address is a single bare address at example.com or
-// maragu.dk, the only domains a test may send a real email to.
-func checkLiveRecipient(address model.EmailAddress) error {
-	parsed, err := mail.ParseAddress(string(address))
-	if err != nil || parsed.Name != "" || parsed.Address != string(address) {
-		return fmt.Errorf("recipient %q is not a single bare email address", address)
-	}
-
-	domain := strings.ToLower(parsed.Address[strings.LastIndex(parsed.Address, "@")+1:])
-	if domain != "example.com" && domain != "maragu.dk" {
-		return fmt.Errorf("recipient %q is not at example.com or maragu.dk", address)
-	}
-
-	return nil
 }
 
 // request received by the test server.
@@ -672,11 +615,11 @@ func newSendOptions() email.SendOptions {
 	}
 }
 
-// messageID recorded on the lettermint.send span, failing the test when there is none.
-func messageID(t *testing.T, spans []sdktrace.ReadOnlySpan) string {
+// messageID recorded on the span, failing the test when there is none.
+func messageID(t *testing.T, span sdktrace.ReadOnlySpan) string {
 	t.Helper()
 
-	for _, attr := range findSpan(t, spans, "lettermint.send").Attributes() {
+	for _, attr := range span.Attributes() {
 		if attr.Key == "lettermint.message_id" {
 			return attr.Value.AsString()
 		}
