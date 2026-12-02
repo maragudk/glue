@@ -15,3 +15,11 @@ HTTP server, handlers, and middleware are in `http`. HTTP session storage is set
 Transactional emails are sent using postmark, see `email`.
 
 Object storage code is in the `s3` and `s3test` packages.
+
+## Memory
+
+Agent memory for this project. Use the `memory` skill before adding, changing, or removing entries.
+
+### Real email only to example.com or maragu.dk
+
+Real sends through a live email provider (Lettermint, Postmark), whether from tests, probes, or manual checks, may only go to addresses at `example.com` or `maragu.dk`, never another live domain, including provider test domains like `@lettermint.dev`. On 2026-12-02 a builder sent to `ok@lettermint.dev` while testing the Lettermint sender, and Markus had it stopped immediately. Put this rule in any brief involving a live send, and check recipient domains in live-test code before running it.
