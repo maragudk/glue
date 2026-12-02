@@ -4,15 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"fmt"
-	"html/template"
 	"io"
 	"io/fs"
 	"log/slog"
 	"maps"
-	"mime"
 	"net/http"
-	"net/mail"
 	"strings"
 	"time"
 
@@ -24,12 +20,9 @@ import (
 	"maragu.dev/errors"
 
 	"maragu.dev/glue/email"
+	"maragu.dev/glue/email/internal/compose"
 	"maragu.dev/glue/model"
 )
-
-// nameAndEmail combo, of the form "Name" <email@example.com>, where the name is either a quoted
-// string or an RFC 2047 encoded-word, and is left out entirely when empty.
-type nameAndEmail = string
 
 // Sender can send transactional emails through Postmark.
 // See https://postmarkapp.com/developer
@@ -41,9 +34,9 @@ type Sender struct {
 	endpointURL       string
 	key               string
 	log               *slog.Logger
-	replyTo           nameAndEmail
+	replyTo           compose.NameAndEmail
 	tracer            trace.Tracer
-	transactionalFrom nameAndEmail
+	transactionalFrom compose.NameAndEmail
 }
 
 type NewSenderOptions struct {
@@ -76,9 +69,9 @@ func NewSender(opts NewSenderOptions) *Sender {
 		endpointURL:       strings.TrimSuffix(opts.EndpointURL, "/"),
 		key:               opts.Key,
 		log:               opts.Log,
-		replyTo:           mustCreateNameAndEmail("ReplyToEmailAddress", opts.ReplyToEmailName, opts.ReplyToEmailAddress),
+		replyTo:           compose.MustAddress("ReplyToEmailAddress", opts.ReplyToEmailName, opts.ReplyToEmailAddress),
 		tracer:            otel.Tracer("maragu.dev/glue/email/postmark"),
-		transactionalFrom: mustCreateNameAndEmail("TransactionalEmailAddress", opts.TransactionalEmailName, opts.TransactionalEmailAddress),
+		transactionalFrom: compose.MustAddress("TransactionalEmailAddress", opts.TransactionalEmailName, opts.TransactionalEmailAddress),
 	}
 }
 
@@ -93,12 +86,12 @@ func (s *Sender) SendTransactional(ctx context.Context, opts email.SendOptions) 
 // See https://postmarkapp.com/developer/user-guide/send-email-with-api
 type requestBody struct {
 	MessageStream string
-	From          nameAndEmail
-	To            nameAndEmail
+	From          compose.NameAndEmail
+	To            compose.NameAndEmail
 
 	// ReplyTo is the only field here an email can do without, and without the tag one that has no
 	// reply-to would go out carrying an empty address.
-	ReplyTo nameAndEmail `json:",omitempty"`
+	ReplyTo compose.NameAndEmail `json:",omitempty"`
 
 	Subject  string
 	TextBody string
@@ -120,7 +113,7 @@ func (s *Sender) send(ctx context.Context, opts email.SendOptions) error {
 
 	// An address can be made hostile from outside, so a refused one is an error. Leaving one out
 	// altogether cannot, so it is a mistake here and panics.
-	to, err := createNameAndEmail(opts.ToName, opts.To)
+	to, err := compose.Address(opts.ToName, opts.To)
 	if err != nil {
 		span.RecordError(err)
 		span.SetStatus(codes.Error, "invalid recipient")
@@ -130,9 +123,9 @@ func (s *Sender) send(ctx context.Context, opts email.SendOptions) error {
 		panic("no recipient email address given")
 	}
 
-	mustHaveAddress("the reply-to", opts.ReplyToName, opts.ReplyTo)
+	compose.MustHaveAddress("the reply-to", opts.ReplyToName, opts.ReplyTo)
 
-	replyTo, err := createNameAndEmail(opts.ReplyToName, opts.ReplyTo)
+	replyTo, err := compose.Address(opts.ReplyToName, opts.ReplyTo)
 	if err != nil {
 		span.RecordError(err)
 		span.SetStatus(codes.Error, "invalid reply-to")
@@ -155,7 +148,7 @@ func (s *Sender) send(ctx context.Context, opts email.SendOptions) error {
 		ReplyTo:       replyTo,
 		To:            to,
 		Subject:       opts.Subject,
-		HtmlBody:      getEmail(s.emails, opts.Template, opts.Preheader, keywords),
+		HtmlBody:      compose.HTML(s.emails, opts.Template, opts.Preheader, keywords),
 	})
 	if err != nil {
 		span.RecordError(err)
@@ -258,120 +251,6 @@ func (s *Sender) sendRequest(ctx context.Context, body requestBody) error {
 	}
 
 	return nil
-}
-
-// createNameAndEmail returns a name and email string ready for inserting into From, To, and ReplyTo
-// fields, and an error if [structuralRune] finds a character in the address that would change the
-// structure of the header. The address is lowercased and trimmed of surrounding whitespace first.
-// An address that is empty by then gives an empty combo, name and all, for a field to leave out.
-// A printable ASCII display name becomes an RFC 5322 quoted string, any other name an RFC 2047
-// encoded-word, and an empty name is left out entirely, so no display name can end its own quoted
-// string or encoded-word. Between that and the check on the address, neither part can turn one
-// address into several or end the header line. Nothing here checks that the address is deliverable
-// or even well-formed, and an address that passes is used exactly as given.
-func createNameAndEmail(name string, email model.EmailAddress) (nameAndEmail, error) {
-	address := mail.Address{Address: email.ToLower().String()}
-
-	if address.Address == "" {
-		return "", nil
-	}
-
-	if r, found := structuralRune(address.Address); found {
-		return "", errors.Newf("email address contains %q, which would change the structure of the header", r)
-	}
-
-	// [mail.Address.String] reaches for Q-encoding for most names that need RFC 2047 encoding, and
-	// Q-encoding leaves a backslash bare, which makes the encoded-word unparseable. B-encoding has no
-	// such gap, so encode those names here and leave only the address to [mail.Address.String].
-	if needsEncodedWord(name) {
-		return mime.BEncoding.Encode("utf-8", name) + " " + address.String(), nil
-	}
-
-	address.Name = name
-	return address.String(), nil
-}
-
-// mustCreateNameAndEmail as [createNameAndEmail], panicking instead of returning an error, and naming
-// the option the address came from so the panic says which one to fix.
-func mustCreateNameAndEmail(option, name string, email model.EmailAddress) nameAndEmail {
-	mustHaveAddress(option, name, email)
-
-	combo, err := createNameAndEmail(name, email)
-	if err != nil {
-		panic(errors.Wrap(err, "error creating name and email for %v", option))
-	}
-	return combo
-}
-
-// mustHaveAddress panics when a display name came without an address to go with it, naming what
-// carried the two so the panic says which one to fix. A name addresses nobody on its own, so the two
-// apart are a mistake where they were chosen, not something an address can be made to do from
-// outside. Left alone, the name would be dropped and the field left out or filled from elsewhere.
-func mustHaveAddress(what, name string, email model.EmailAddress) {
-	if name != "" && email.ToLower() == "" {
-		panic(fmt.Sprintf("%v has a display name %q but no email address", what, name))
-	}
-}
-
-// structuralRune returns the first rune of the email address that would change the structure of the
-// header it goes into, and whether there was one. Angle brackets and the comma delimit addresses, and
-// [mail.Address.String] copies the domain of an address into the header verbatim, so one placed there
-// would end the address, start another, or split it in two. Control characters are refused across the
-// whole address for two reasons: a carriage return or line feed in the domain would end the header
-// line, and [mail.Address.String] quotes the local part without escaping controls, dropping them
-// instead, which would send the mail to a different mailbox than the one asked for.
-func structuralRune(email string) (rune, bool) {
-	for _, r := range email {
-		if r == '<' || r == '>' || r == ',' || r < ' ' || r == '\x7f' {
-			return r, true
-		}
-	}
-	return 0, false
-}
-
-// needsEncodedWord reports whether the display name has to become an RFC 2047 encoded-word because a
-// quoted string cannot carry it. The condition is the one [mime.WordEncoder.Encode] uses to decide
-// whether to encode at all: a name it would pass through unchanged must go down the quoting path
-// instead, or it would end up in the header raw and unquoted.
-func needsEncodedWord(name string) bool {
-	for _, r := range name {
-		if (r < ' ' || r > '~') && r != '\t' {
-			return true
-		}
-	}
-	return false
-}
-
-// getEmail from the given path, panicking on errors.
-// It also replaces keywords given in the map.
-// The preheader and the keywords are text, and are HTML-escaped where they go into the email, so
-// neither can bring markup of its own into it. The email at path and the layout around it are markup
-// already, and go in as they are.
-// The body is substituted into the layout on its own first, since it is a template in its own right
-// and its placeholders must still expand. Everything else then goes in a single [strings.Replacer]
-// pass over the combined document, so a substituted value is never rescanned: a {{...}} sequence
-// inside a preheader or keyword value arrives in the output as literal text, not as a placeholder of
-// its own.
-// Email preheader text should be between 40-130 characters long.
-func getEmail(emails fs.FS, path, preheader string, keywords model.Keywords) string {
-	emailBody, err := fs.ReadFile(emails, path+".html")
-	if err != nil {
-		panic(err)
-	}
-
-	layout, err := fs.ReadFile(emails, "layout.html")
-	if err != nil {
-		panic(err)
-	}
-
-	email := strings.ReplaceAll(string(layout), "{{body}}", string(emailBody))
-
-	oldnew := []string{"{{preheader}}", template.HTMLEscapeString(preheader)}
-	for keyword, replacement := range keywords {
-		oldnew = append(oldnew, "{{"+keyword+"}}", template.HTMLEscapeString(replacement))
-	}
-
-	return strings.NewReplacer(oldnew...).Replace(email)
 }
 
 func (s *Sender) operationTracerStart(ctx context.Context, operation string, opts ...trace.SpanStartOption) (context.Context, trace.Span) {

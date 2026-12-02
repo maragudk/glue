@@ -5,7 +5,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"net/mail"
 	"os"
 	"strings"
 	"sync"
@@ -91,87 +90,6 @@ func TestSender_SendTransactional(t *testing.T) {
 		is.True(t, strings.Contains(body, "<h1>Hello</h1>"), "title keyword was not replaced")
 		is.True(t, strings.Contains(body, "<p>World</p>"), "content keyword was not replaced")
 		is.True(t, strings.Contains(body, `<span class="preheader">Hey there.</span>`), "preheader was not replaced")
-	})
-
-	// The preheader and the keywords are both text a sender hands over, and both are escaped where
-	// they go into the email, so neither can bring markup of its own into it.
-	substituted := []struct {
-		name      string
-		preheader string
-		keywords  model.Keywords
-		expected  string
-	}{
-		{
-			name:      "escapes the preheader",
-			preheader: `<script>alert("hi")</script>`,
-			expected:  `<span class="preheader">&lt;script&gt;alert(&#34;hi&#34;)&lt;/script&gt;</span>`,
-		},
-		{
-			name:      "escapes a keyword",
-			preheader: "Hey there.",
-			keywords:  model.Keywords{"title": `<script>alert("hi")</script>`},
-			expected:  `<h1>&lt;script&gt;alert(&#34;hi&#34;)&lt;/script&gt;</h1>`,
-		},
-	}
-
-	for _, test := range substituted {
-		t.Run(test.name, func(t *testing.T) {
-			sender, rec := newSender(t, nil)
-
-			opts := newSendOptions()
-			opts.Preheader = test.preheader
-			opts.Keywords = test.keywords
-
-			err := sender.SendTransactional(t.Context(), opts)
-			is.NotError(t, err)
-
-			body := rec.get().HtmlBody
-			is.True(t, strings.Contains(body, test.expected), "substituted text was not escaped")
-			is.True(t, !strings.Contains(body, "<script>"), "substituted text brought markup into the email")
-		})
-	}
-
-	// Substituted values are data, not templates: a {{...}} sequence inside one must arrive in the
-	// output literally, never expanded, regardless of which other keyword happens to be substituted
-	// first.
-	t.Run("does not reprocess a {{...}} sequence in a substituted value as a template", func(t *testing.T) {
-		sender, rec := newSender(t, nil)
-
-		opts := newSendOptions()
-		opts.Preheader = "See {{appName}} for more"
-		opts.Keywords = model.Keywords{
-			"title":   "About {{content}}",
-			"content": "About {{title}}",
-		}
-
-		err := sender.SendTransactional(t.Context(), opts)
-		is.NotError(t, err)
-
-		body := rec.get().HtmlBody
-		is.True(t, strings.Contains(body, `<span class="preheader">See {{appName}} for more</span>`), "preheader placeholder was expanded")
-		is.True(t, strings.Contains(body, "<h1>About {{content}}</h1>"), "title keyword placeholder was expanded")
-		is.True(t, strings.Contains(body, "<p>About {{title}}</p>"), "content keyword placeholder was expanded")
-	})
-
-	// Map iteration order is randomised per run, so a substitution order bug would show up as flaky
-	// output rather than a hard failure. Repeating the render catches that instead of relying on luck.
-	t.Run("renders identically every time, regardless of keyword map order", func(t *testing.T) {
-		sender, rec := newSender(t, nil)
-
-		opts := newSendOptions()
-		opts.Keywords = model.Keywords{
-			"title":   "About {{content}}",
-			"content": "About {{title}}",
-		}
-
-		for range 25 {
-			err := sender.SendTransactional(t.Context(), opts)
-			is.NotError(t, err)
-
-			body := rec.get().HtmlBody
-			is.True(t, strings.Contains(body, "<h1>About {{content}}</h1>"), "title keyword placeholder was expanded")
-			is.True(t, strings.Contains(body, "<p>About {{title}}</p>"), "content keyword placeholder was expanded")
-		}
 	})
 
 	// The sender fills in these three itself, from what it and the send were given, and the templates
@@ -286,25 +204,6 @@ func TestSender_SendTransactional(t *testing.T) {
 		is.Equal(t, `<someone@example.com>`, rec.get().ReplyTo)
 	})
 
-	t.Run("encodes a reply-to name like a recipient name", func(t *testing.T) {
-		sender, rec := newSender(t, nil)
-
-		opts := newSendOptions()
-		opts.ReplyTo = "someone@example.com"
-		opts.ReplyToName = "Søren\r\nBcc: evil@example.com"
-
-		err := sender.SendTransactional(t.Context(), opts)
-		is.NotError(t, err)
-
-		replyTo := rec.get().ReplyTo
-		is.Equal(t, `=?utf-8?b?U8O4cmVuDQpCY2M6IGV2aWxAZXhhbXBsZS5jb20=?= <someone@example.com>`, replyTo)
-
-		addresses, err := mail.ParseAddressList(replyTo)
-		is.NotError(t, err)
-		is.Equal(t, 1, len(addresses))
-		is.Equal(t, "someone@example.com", addresses[0].Address)
-	})
-
 	t.Run("leaves out the reply-to when neither the sender nor the send has one", func(t *testing.T) {
 		endpointURL, rec := newServer(t, nil)
 
@@ -338,210 +237,31 @@ func TestSender_SendTransactional(t *testing.T) {
 		is.Equal(t, 0, rec.requests())
 	})
 
-	tests := []struct {
-		name        string
-		displayName string
-		expected    string
-	}{
-		{
-			name:        "renders a plain ASCII name as a quoted string",
-			displayName: "Markus",
-			expected:    `"Markus" <you@example.com>`,
-		},
-		{
-			name:        "renders an empty name as just the address",
-			displayName: "",
-			expected:    `<you@example.com>`,
-		},
-		{
-			name:        "quotes a name containing a comma",
-			displayName: "Doe, John",
-			expected:    `"Doe, John" <you@example.com>`,
-		},
-		{
-			name:        "escapes double quotes and backslashes in a name",
-			displayName: `Ba"ck\slash`,
-			expected:    `"Ba\"ck\\slash" <you@example.com>`,
-		},
-		{
-			name:        "quotes a name that tries to smuggle in a second recipient",
-			displayName: `You, "Friend" <evil@example.com>`,
-			expected:    `"You, \"Friend\" <evil@example.com>" <you@example.com>`,
-		},
-		{
-			name:        "quotes a name with a tab that tries to smuggle in a second recipient",
-			displayName: "You\t<evil@example.com>",
-			expected:    "\"You\t<evil@example.com>\" <you@example.com>",
-		},
-		{
-			// A line break in a name would otherwise end the header and let the rest of the name
-			// start one of its own. Encoding the name leaves no raw CRLF to break on.
-			name:        "encodes a name containing a line break, so it cannot start a header of its own",
-			displayName: "You\r\nBcc: evil@example.com",
-			expected:    `=?utf-8?b?WW91DQpCY2M6IGV2aWxAZXhhbXBsZS5jb20=?= <you@example.com>`,
-		},
-		{
-			name:        "encodes a non-ASCII name as an encoded-word",
-			displayName: "Søren",
-			expected:    `=?utf-8?b?U8O4cmVu?= <you@example.com>`,
-		},
-		{
-			name:        "encodes a non-ASCII name containing a backslash as an encoded-word",
-			displayName: `Sø\ren`,
-			expected:    `=?utf-8?b?U8O4XHJlbg==?= <you@example.com>`,
-		},
-	}
+	t.Run("encodes a non-ASCII recipient name as an encoded-word", func(t *testing.T) {
+		sender, rec := newSender(t, nil)
 
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			sender, rec := newSender(t, nil)
+		opts := newSendOptions()
+		opts.ToName = "Søren"
 
-			opts := newSendOptions()
-			opts.ToName = test.displayName
+		err := sender.SendTransactional(t.Context(), opts)
+		is.NotError(t, err)
 
-			err := sender.SendTransactional(t.Context(), opts)
-			is.NotError(t, err)
+		is.Equal(t, `=?utf-8?b?U8O4cmVu?= <you@example.com>`, rec.get().To)
+	})
 
-			to := rec.get().To
-			is.Equal(t, test.expected, to)
+	t.Run("returns error on a recipient address that would change the structure of the header", func(t *testing.T) {
+		sender, rec := newSender(t, nil)
 
-			// Whatever the name contains, the rendered value must be one address, with the name
-			// intact, and must carry no raw line break for a header of its own to start after.
-			is.True(t, !strings.ContainsAny(to, "\r\n"), "rendered value has a raw line break")
+		opts := newSendOptions()
+		opts.To = "you@example.com>, <evil@example.com"
 
-			addresses, err := mail.ParseAddressList(to)
-			is.NotError(t, err)
-			is.Equal(t, 1, len(addresses))
-			is.Equal(t, test.displayName, addresses[0].Name)
-			is.Equal(t, "you@example.com", addresses[0].Address)
-		})
-	}
+		err := sender.SendTransactional(t.Context(), opts)
+		is.True(t, err != nil, "address was not rejected")
+		is.Equal(t, `error creating recipient: email address contains '>', which would change the structure of the header`, err.Error())
 
-	// The display name is quoted or encoded, but the address goes into the header as given, so an
-	// address that would restructure the header around it has to be refused outright. Rewriting it
-	// into something acceptable risks delivering to a mailbox nobody asked for.
-	rejected := []struct {
-		name     string
-		address  model.EmailAddress
-		expected string
-	}{
-		{
-			name:     "rejects an address that closes the angle-addr to append a second recipient",
-			address:  "you@example.com>, <evil@example.com",
-			expected: `error creating recipient: email address contains '>', which would change the structure of the header`,
-		},
-		{
-			name:     "rejects an address with a line break that would start a header of its own",
-			address:  "you@example.com\r\nBcc: evil@example.com",
-			expected: `error creating recipient: email address contains '\r', which would change the structure of the header`,
-		},
-		{
-			name:     "rejects an address with a blank line that would start the body",
-			address:  "you@example.com\r\n\r\nEvil body",
-			expected: `error creating recipient: email address contains '\r', which would change the structure of the header`,
-		},
-		{
-			name:     "rejects an address with a null byte, which would silently change the mailbox",
-			address:  "yo\x00u@example.com",
-			expected: `error creating recipient: email address contains '\x00', which would change the structure of the header`,
-		},
-		{
-			name:     "rejects an address with a delete, which would silently change the mailbox",
-			address:  "yo\x7fu@example.com",
-			expected: `error creating recipient: email address contains '\x7f', which would change the structure of the header`,
-		},
-		{
-			name:     "rejects an address opening a second angle-addr",
-			address:  "you@example.com <evil@example.com",
-			expected: `error creating recipient: email address contains '<', which would change the structure of the header`,
-		},
-		{
-			name:     "rejects an address separating a second recipient with a comma",
-			address:  "you@example.com,evil@example.com",
-			expected: `error creating recipient: email address contains ',', which would change the structure of the header`,
-		},
-		{
-			name:     "rejects an address with a tab",
-			address:  "you@example.com\tevil",
-			expected: `error creating recipient: email address contains '\t', which would change the structure of the header`,
-		},
-	}
-
-	for _, test := range rejected {
-		t.Run(test.name, func(t *testing.T) {
-			sender, rec := newSender(t, nil)
-
-			opts := newSendOptions()
-			opts.To = test.address
-
-			err := sender.SendTransactional(t.Context(), opts)
-			is.True(t, err != nil, "address was not rejected")
-			is.Equal(t, test.expected, err.Error())
-
-			// The address is refused before anything reaches Postmark.
-			is.Equal(t, 0, rec.requests())
-		})
-	}
-
-	// The check is narrow on purpose: it asks only what the address would do to the header around it,
-	// never whether the address is one Postmark can deliver to.
-	accepted := []struct {
-		name     string
-		address  model.EmailAddress
-		expected string
-	}{
-		{
-			name:     "accepts an address without a dotted domain",
-			address:  "you@localhost",
-			expected: `"You" <you@localhost>`,
-		},
-		{
-			name:     "accepts an IPv4 address literal",
-			address:  "you@[192.168.1.1]",
-			expected: `"You" <you@[192.168.1.1]>`,
-		},
-		{
-			// The address is lowercased, so the standardised IPv6 tag comes out as "ipv6".
-			name:     "accepts an IPv6 address literal, colons and all",
-			address:  "you@[IPv6:2001:db8::1]",
-			expected: `"You" <you@[ipv6:2001:db8::1]>`,
-		},
-		{
-			name:     "accepts an internationalised domain name",
-			address:  "you@例え.jp",
-			expected: `"You" <you@例え.jp>`,
-		},
-		{
-			// A semicolon ends a group in RFC 5322, but a display name is always followed by an
-			// angle-addr here, so there is no group for it to end, and any second address it tries to
-			// introduce is pulled into the quoted local part.
-			name:     "accepts a semicolon, which cannot open a group from inside the angle-addr",
-			address:  "you@example.com;evil@example.com",
-			expected: `"You" <"you@example.com;evil"@example.com>`,
-		},
-	}
-
-	for _, test := range accepted {
-		t.Run(test.name, func(t *testing.T) {
-			sender, rec := newSender(t, nil)
-
-			opts := newSendOptions()
-			opts.To = test.address
-
-			err := sender.SendTransactional(t.Context(), opts)
-			is.NotError(t, err)
-
-			to := rec.get().To
-			is.Equal(t, test.expected, to)
-
-			// An accepted address still has to leave the header with one address in it and no way to
-			// start another, even where a stricter parser would not accept the address itself.
-			is.True(t, !strings.ContainsAny(to, "\r\n"), "rendered value has a raw line break")
-			is.Equal(t, 1, strings.Count(to, "<"))
-			is.True(t, strings.HasSuffix(to, ">"), "rendered value does not end in an angle-addr")
-			is.True(t, !strings.ContainsAny(to[strings.LastIndex(to, "<"):], ","), "angle-addr can introduce another address")
-		})
-	}
+		// The address is refused before anything reaches Postmark.
+		is.Equal(t, 0, rec.requests())
+	})
 }
 
 func TestNewSender(t *testing.T) {
