@@ -68,3 +68,16 @@ Alternatives considered:
 - Drop the keyword: apps that need unsubscribe handle it themselves.
 
 Decision: drop it. The opt-out record lived only at the provider, so switching providers would silently lose every opt-out, and the app had no record of its own to carry over. An app that needs unsubscribe now owns the link, the opt-out record, and the check before sending. The `{{unsubscribe}}` placeholder and the empty footer around it are gone from the default layout, and an app layout that still has the placeholder renders it literally unless the app passes a keyword of that name. The `broadcast` stream, the marketing branch, and `MarketingEmailAddress`/`MarketingEmailName` are removed from `postmark.NewSenderOptions` along with it. Both are breaking changes, made on purpose.
+
+## 2026-12-02: The `lettermint` sender uses plain `net/http`, trusts any 2xx, and refuses redirects
+
+The new `lettermint.Sender` had to decide how to talk to Lettermint and what counts as a sent email.
+
+Alternatives considered:
+
+- Lettermint's Go SDK: young, and one more dependency for a single POST. The `postmark` sender already shows the shape with plain `net/http`, so the two senders read alike.
+- Treating only 202 as success: Lettermint documents 202, but any 2xx means it took the email, and failing a send it accepted would risk a retry sending it twice.
+- A special case for suppressed recipients, like the `postmark` sender's ErrorCode 406: Lettermint accepts a send to a suppressed address with 202, skips it, and reports that only by webhook. There is nothing at send time to special-case.
+- Following redirects, as `net/http` does by default: a 301 or 302 turns the POST into a GET without the email, and the `x-lettermint-token` header goes along to whatever host the redirect names. With any 2xx counting as success, the redirect target answering 200 would make a lost email look sent.
+
+Decision: plain `net/http`, any 2xx is a sent email, no suppression case, and redirects are refused with `http.ErrUseLastResponse`, so a 3xx fails the send like any other non-2xx status. The `postmark` sender still follows redirects. Markus left it that way on purpose: Postmark's API does not redirect sends, so the risk is low, and changing it was outside this work.

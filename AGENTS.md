@@ -12,7 +12,7 @@ Background jobs use a queue in the database, and supporting code is in `jobs`.
 
 HTTP server, handlers, and middleware are in `http`. HTTP session storage is set up in `sqlitestore` or `postgresstore`. HTML is generated with gomponents in the `html` package.
 
-Transactional emails are sent using postmark, see `email`.
+Transactional emails are sent through Postmark (`email/postmark`) or Lettermint (`email/lettermint`). Both implement `email.Sender` and share their rendering and checks in `email/internal`. Test helpers are in `email/postmarktest` and `email/letterminttest`.
 
 Object storage code is in the `s3` and `s3test` packages.
 
