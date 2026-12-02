@@ -251,3 +251,64 @@ Keeping the span status descriptions shared without inventing typed errors. Pass
 
 - Markus to decide whether `letterminttest` keeps the `maragu.dev` defaults.
 - The idempotency key, the exported error type, and refusing redirects in `postmark.Sender` from step 3 are still open. The other step 3 items are done.
+
+## Step 5: Example addresses in the helper, the live test fails without a key, and decisions.md is deleted
+
+**Author:** lettermint-builder-4
+
+### Prompt Context
+
+**Verbatim prompt:** (from the main agent's brief, abridged) In `/email/letterminttest/helper.go`, change the `TRANSACTIONAL_EMAIL_ADDRESS` and `REPLY_TO_EMAIL_ADDRESS` defaults back to `example.com` addresses, matching `/email/postmarktest/helper.go`. Then make the live sandbox test set its own addresses: from `TRANSACTIONAL_EMAIL_ADDRESS` defaulting to `support@mail.maragu.dev`, and reply-to `REPLY_TO_EMAIL_ADDRESS` defaulting to `support@maragu.dev`. It must keep working in CI, where only `LETTERMINT_KEY` is set. Two later messages added: the live test must not skip without `LETTERMINT_KEY` but fail with a clear message, and `/docs/decisions.md` is deleted entirely. HARD RULE: real sends only to `example.com` or `maragu.dk`.
+
+**Interpretation:** Take the `maragu.dev` addresses out of the public helper and into the one test that wants them, stop the live test skipping, and drop the decisions log.
+
+**Inferred intent:** A public test helper shouldn't carry Markus's real addresses, a skipped test must not look like a passing one, and the repo shouldn't keep a document Markus no longer uses.
+
+### What I did
+
+**Commits.** `d235f29` changes the defaults in `/email/letterminttest/helper.go` to `transactional@example.com` and `support@example.com`, as in `/email/postmarktest/helper.go`. `4c8e3d8` changes the live test, and `d6ba63a` deletes `/docs/decisions.md`.
+
+**Live test.** `TestLiveSendTransactional` in `/email/lettermint/lettermint_test.go` first calls `t.Setenv` for `TRANSACTIONAL_EMAIL_ADDRESS` and `REPLY_TO_EMAIL_ADDRESS`, with `env.GetStringOrDefault` over the same names, defaulting to `support@mail.maragu.dev` and `support@maragu.dev`. `t.Setenv` restores them afterwards. Then it calls `letterminttest.NewSender`, which loads `/email/.env.test` over them with `os.Setenv`, so addresses in the file win and a developer's exported values survive when there is no file. Where nothing is set, as in CI, the test's defaults reach the sender through the helper. The doc comment now says which addresses the test sends from. The helper's doc comment ("with defaults for anything unset") didn't misdescribe anything and stayed as it was.
+
+**No skip.** The `t.Skip` on an unset `LETTERMINT_KEY` is now `t.Fatal("LETTERMINT_KEY is not set, set it to a sandbox project's key to send through Lettermint")`, and the doc comment's paragraph on fork PRs is gone. The test skips only under `-short`, through `letterminttest.NewSender`. I looked for other skips on missing configuration on the branch: `git diff main` shows only that one, and the only other `t.Skip`/`SkipNow` calls in the repo are the `testing.Short()` ones in the test helpers.
+
+**decisions.md.** I first rewrote the 2026-12-02 entry about the skip, which `4c8e3d8` still contains, then Markus asked for the whole file to go. `d6ba63a` deletes it. A grep for `decisions` outside `/docs/diary` found no other references to the file. Step 4 of this diary still refers to the entries it added there, and stays as written.
+
+**Proof.** With `/email/.env.test` moved to the scratchpad and `LETTERMINT_KEY` unset:
+
+- `go test -count=1 -v -run TestLive ./email/lettermint` gave `lettermint_test.go:474: LETTERMINT_KEY is not set, set it to a sandbox project's key to send through Lettermint` and `--- FAIL: TestLiveSendTransactional`.
+- The same with `-short` gave `--- SKIP: TestLiveSendTransactional` and `ok`.
+- To mimic CI, I exported only `LETTERMINT_KEY` (read from the moved file without printing it), with the file still moved aside: both subtests passed against the sandbox.
+
+I put the file back afterwards. `make lint`, `go test -shuffle on -count=1 ./email/...` (live test included), and `go test -short ./...` pass.
+
+### Why
+
+The helper is public, and `postmarktest` already sets the precedent of `example.com` defaults. The `maragu.dev` addresses are only needed where the live test goes through Lettermint, and Markus's environment file already sets them for his own runs. A test that needs a key fails when it is missing, because a skip looks like a pass.
+
+### What worked
+
+Setting the addresses in the environment before calling the helper meant no new helper options, and the existing precedence (file over default) came out right without extra code.
+
+### What didn't work
+
+My first CI-mimic command, which moved the file, ran three test commands, restored the file, and ran `git status` in one line, was refused with "This session is isolated in the worktree ..., but this command names git in a form too complex to verify that it stays inside the worktree. Refusing to run it". Nothing had run, so the file stayed in place. I split it into plain commands.
+
+### What I learned
+
+`env.Load` in `maragu.dev/env` calls `os.Setenv` unconditionally, so values in a file override whatever is already in the environment, including exported ones. Defaults set before the helper loads the file therefore only apply when the file doesn't set that name.
+
+### What was tricky
+
+Letting the test choose its own addresses while still using the shared helper, since the helper takes no options. Setting the environment first was the smallest way.
+
+### What warrants review
+
+- With a file present, an exported `TRANSACTIONAL_EMAIL_ADDRESS` is overridden by the file, because of `env.Load`. That is the helper's existing behaviour for both senders.
+- CI on a fork PR, which gets no secrets, now fails at this test with a message that says why. That follows from the no-skip rule.
+- `s3/bucket_test.go` has an `os.Getenv(key) == ""` check, but it sets defaults with `t.Setenv` rather than skipping, so I left it.
+
+### Future work
+
+- Markus to decide whether fork PRs should get the sandbox key some other way, since they now fail this test.
+- Step 4's future-work and review lines about `letterminttest` keeping the `maragu.dev` defaults are settled by this step: it does not keep them.
