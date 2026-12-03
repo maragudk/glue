@@ -176,19 +176,26 @@ func (s *Sender) sendRequest(ctx context.Context, span trace.Span, body requestB
 	defer func() {
 		_ = res.Body.Close()
 	}()
+
+	span.SetAttributes(semconv.HTTPResponseStatusCode(res.StatusCode))
+	accepted := res.StatusCode >= 200 && res.StatusCode < 300
+
 	bodyAsBytes, err = io.ReadAll(res.Body)
 	if err != nil {
+		// The status says whether Lettermint has accepted the email, so a body that breaks off after an
+		// acceptance does not fail the send, which would have the email sent again on a retry.
+		if accepted {
+			s.log.InfoContext(ctx, "Sent email, but could not read the response body", "status code", res.StatusCode, "error", err)
+			return nil
+		}
 		span.RecordError(err)
 		span.SetStatus(codes.Error, "read response failed")
-		return errors.Wrap(err, "error reading response body")
+		return errors.Wrap(err, "error reading response body, got http status code %v", res.StatusCode)
 	}
 
-	span.SetAttributes(
-		semconv.HTTPResponseStatusCode(res.StatusCode),
-		semconv.HTTPResponseBodySize(len(bodyAsBytes)),
-	)
+	span.SetAttributes(semconv.HTTPResponseBodySize(len(bodyAsBytes)))
 
-	if res.StatusCode >= 200 && res.StatusCode < 300 {
+	if accepted {
 		// Lettermint has accepted the email, so the send succeeded, and a body without a message ID only
 		// goes in the log.
 		var r successResponse

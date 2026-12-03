@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"maps"
@@ -191,6 +192,38 @@ func TestSender_SendTransactional(t *testing.T) {
 			is.True(t, span.Status().Code != codes.Error, "span status is error")
 		})
 	}
+
+	// Lettermint has accepted the email once the status says so, and failing the send would have it
+	// sent again on a retry.
+	t.Run("returns no error on 202 with a body that breaks off", func(t *testing.T) {
+		sr := oteltest.NewSpanRecorder(t)
+
+		sender, _ := newSender(t, brokenBody(t, http.StatusAccepted))
+
+		err := sender.SendTransactional(t.Context(), newSendOptions())
+		is.NotError(t, err)
+
+		span := findSpan(t, sr.Ended(), "lettermint.send")
+		attrs := span.Attributes()
+		is.True(t, oteltest.HasAttribute(attrs, semconv.HTTPResponseStatusCode(http.StatusAccepted)), "no http.response.status_code")
+		is.True(t, !oteltest.HasAttributeKey(attrs, "lettermint.message_id"), "has lettermint.message_id")
+		is.True(t, span.Status().Code != codes.Error, "span status is error")
+	})
+
+	t.Run("returns error with the status on 503 with a body that breaks off", func(t *testing.T) {
+		sr := oteltest.NewSpanRecorder(t)
+
+		sender, _ := newSender(t, brokenBody(t, http.StatusServiceUnavailable))
+
+		err := sender.SendTransactional(t.Context(), newSendOptions())
+		is.True(t, err != nil, "send did not fail")
+		is.Equal(t, "error reading response body, got http status code 503: unexpected EOF", err.Error())
+
+		span := findSpan(t, sr.Ended(), "lettermint.send")
+		is.True(t, oteltest.HasAttribute(span.Attributes(), semconv.HTTPResponseStatusCode(http.StatusServiceUnavailable)), "no http.response.status_code")
+		is.Equal(t, codes.Error, span.Status().Code)
+		is.Equal(t, "read response failed", span.Status().Description)
+	})
 
 	// Following a redirect would turn the POST into a GET without the email, and hand the token to
 	// whatever host the redirect names.
@@ -606,6 +639,27 @@ func accepted(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusAccepted)
 	_, _ = w.Write([]byte(`{"message_id":"msg_123","status":"pending"}`))
+}
+
+// brokenBody answers with the given status and a Content-Length longer than the body it writes, then
+// closes the connection, so reading the body fails after the status has come through.
+func brokenBody(t *testing.T, status int) http.HandlerFunc {
+	t.Helper()
+
+	return func(w http.ResponseWriter, r *http.Request) {
+		conn, buf, err := http.NewResponseController(w).Hijack()
+		if err != nil {
+			t.Error("error hijacking connection:", err)
+			return
+		}
+		defer func() {
+			_ = conn.Close()
+		}()
+
+		_, _ = fmt.Fprintf(buf, "HTTP/1.1 %v %v\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{\"message_id\":",
+			status, http.StatusText(status))
+		_ = buf.Flush()
+	}
 }
 
 // newServer which records each request before delegating to the given handler, returning the
