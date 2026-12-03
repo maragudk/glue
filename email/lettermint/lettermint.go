@@ -68,8 +68,9 @@ func NewSender(opts NewSenderOptions) *Sender {
 
 	return &Sender{
 		client: &http.Client{
-			// A redirect is not followed, so it fails the send: following it would turn the POST into a
-			// GET without the email, and hand the token to whatever host the redirect names.
+			// A redirect is not followed, so it fails the send: following it would hand the token to
+			// whatever host the redirect names, and a 301, 302, or 303 would also turn the POST into a GET
+			// without the email.
 			CheckRedirect: func(*http.Request, []*http.Request) error {
 				return http.ErrUseLastResponse
 			},

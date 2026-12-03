@@ -226,8 +226,8 @@ func TestSender_SendTransactional(t *testing.T) {
 		is.Equal(t, "read response failed", span.Status().Description)
 	})
 
-	// Following a redirect would turn the POST into a GET without the email, and hand the token to
-	// whatever host the redirect names.
+	// Following a redirect would hand the token to whatever host the redirect names, and a 302 like
+	// this one would also turn the POST into a GET without the email.
 	t.Run("returns error on a redirect, without following it", func(t *testing.T) {
 		target, targetRec := newServer(t, nil)
 
@@ -497,7 +497,7 @@ func TestNewSender(t *testing.T) {
 // It fails without LETTERMINT_KEY, and skips only under -short.
 // The name shares no prefix with the other tests, so running those by name never sends an email.
 func TestLiveSendTransactional(t *testing.T) {
-	// The environment file is loaded after this, so the addresses in it win over these defaults.
+	// [letterminttest.NewSender] loads the environment file over these, so the addresses in it win.
 	t.Setenv("TRANSACTIONAL_EMAIL_ADDRESS", env.GetStringOrDefault("TRANSACTIONAL_EMAIL_ADDRESS", "support@mail.maragu.dev"))
 	t.Setenv("REPLY_TO_EMAIL_ADDRESS", env.GetStringOrDefault("REPLY_TO_EMAIL_ADDRESS", "support@maragu.dev"))
 
