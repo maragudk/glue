@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
@@ -570,7 +571,15 @@ func requireSandbox(t *testing.T, key string) {
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("x-lettermint-token", key)
 
-	res, err := http.DefaultClient.Do(req)
+	// As in [lettermint.Sender], a redirect is not followed, so the token goes nowhere but Lettermint,
+	// and a request that hangs fails the test instead of stalling it.
+	client := &http.Client{
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+		Timeout: 3 * time.Second,
+	}
+	res, err := client.Do(req)
 	is.NotError(t, err)
 	defer func() {
 		_ = res.Body.Close()
