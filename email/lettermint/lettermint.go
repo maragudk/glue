@@ -183,9 +183,10 @@ func (s *Sender) sendRequest(ctx context.Context, span trace.Span, body requestB
 
 	bodyAsBytes, err = io.ReadAll(res.Body)
 	if err != nil {
-		// The status says whether Lettermint has accepted the email, so a body that breaks off after an
-		// acceptance does not fail the send, which would have the email sent again on a retry.
+		// The status says Lettermint has accepted the email, so the send succeeded, whatever happens to
+		// the body after it, and the read error is recorded without an error status.
 		if accepted {
+			span.RecordError(err)
 			s.log.InfoContext(ctx, "Sent email, but could not read the response body", "status code", res.StatusCode, "error", err)
 			return nil
 		}

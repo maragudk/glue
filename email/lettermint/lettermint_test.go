@@ -194,12 +194,19 @@ func TestSender_SendTransactional(t *testing.T) {
 		})
 	}
 
-	// Lettermint has accepted the email once the status says so, and failing the send would have it
-	// sent again on a retry.
-	t.Run("returns no error on 202 with a body that breaks off", func(t *testing.T) {
+	// The status says Lettermint has accepted the email, so the send succeeded, whatever happens to
+	// the body after it. The read error still goes on the span and in the log.
+	t.Run("returns no error on 202 with a body that breaks off, and records the read error", func(t *testing.T) {
 		sr := oteltest.NewSpanRecorder(t)
 
-		sender, _ := newSender(t, brokenBody(t, http.StatusAccepted))
+		endpointURL, _ := newServer(t, brokenBody(t, http.StatusAccepted))
+
+		var log strings.Builder
+		sender := lettermint.NewSender(lettermint.NewSenderOptions{
+			Emails:      os.DirFS("../emails"),
+			EndpointURL: endpointURL,
+			Log:         slog.New(slog.NewTextHandler(&log, nil)),
+		})
 
 		err := sender.SendTransactional(t.Context(), newSendOptions())
 		is.NotError(t, err)
@@ -207,8 +214,13 @@ func TestSender_SendTransactional(t *testing.T) {
 		span := findSpan(t, sr.Ended(), "lettermint.send")
 		attrs := span.Attributes()
 		is.True(t, oteltest.HasAttribute(attrs, semconv.HTTPResponseStatusCode(http.StatusAccepted)), "no http.response.status_code")
+		is.True(t, !oteltest.HasAttributeKey(attrs, semconv.HTTPResponseBodySizeKey), "has http.response.body.size")
 		is.True(t, !oteltest.HasAttributeKey(attrs, "lettermint.message_id"), "has lettermint.message_id")
 		is.True(t, span.Status().Code != codes.Error, "span status is error")
+		is.True(t, slices.ContainsFunc(span.Events(), func(e sdktrace.Event) bool { return e.Name == "exception" }), "no exception event")
+
+		is.True(t, strings.Contains(log.String(), `msg="Sent email, but could not read the response body"`), "no log line")
+		is.True(t, strings.Contains(log.String(), `error="unexpected EOF"`), "log line has no read error")
 	})
 
 	t.Run("returns error with the status on 503 with a body that breaks off", func(t *testing.T) {
@@ -571,8 +583,8 @@ func requireSandbox(t *testing.T, key string) {
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("x-lettermint-token", key)
 
-	// As in [lettermint.Sender], a redirect is not followed, so the token goes nowhere but Lettermint,
-	// and a request that hangs fails the test instead of stalling it.
+	// A redirect is not followed, so the token goes nowhere but Lettermint, and a request that hangs
+	// fails the test instead of stalling it.
 	client := &http.Client{
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
