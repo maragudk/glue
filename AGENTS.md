@@ -12,6 +12,18 @@ Background jobs use a queue in the database, and supporting code is in `jobs`.
 
 HTTP server, handlers, and middleware are in `http`. HTTP session storage is set up in `sqlitestore` or `postgresstore`. HTML is generated with gomponents in the `html` package.
 
-Transactional emails are sent using postmark, see `email`.
+Transactional emails are sent through Postmark (`email/postmark`) or Lettermint (`email/lettermint`). Both implement `email.Sender` and share their rendering and checks in `email/internal`. Test helpers are in `email/postmarktest` and `email/letterminttest`.
 
 Object storage code is in the `s3` and `s3test` packages.
+
+## Memory
+
+Agent memory for this project. Use the `memory` skill before adding, changing, or removing entries.
+
+### Real email only to example.com or maragu.dk
+
+Real sends through a live email provider (Lettermint, Postmark), whether from tests, probes, or manual checks, may only go to addresses at `example.com` or `maragu.dk`, never another live domain, including provider test domains like `@lettermint.dev`. On 2026-12-02 a builder sent to `ok@lettermint.dev` while testing the Lettermint sender, and Markus had it stopped immediately. Put this rule in any brief involving a live send, and check recipient domains in live-test code before running it.
+
+### Tests fail on missing config, never skip
+
+A test that needs a key or other config fails with a clear message when it's missing; it only skips under `-short`. On 2026-12-02 a brief asked for the live Lettermint test to skip without `LETTERMINT_KEY` (so fork PRs without secrets would pass), and Markus reversed it: "Don't skip tests!" Don't brief sub-agents otherwise.
