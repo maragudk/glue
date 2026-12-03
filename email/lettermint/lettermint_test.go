@@ -536,7 +536,7 @@ func TestLiveSendTransactional(t *testing.T) {
 	t.Run("returns the error from Lettermint for a from address without a domain", func(t *testing.T) {
 		sender := lettermint.NewSender(lettermint.NewSenderOptions{
 			Emails:                    email.GetTemplates(),
-			Key:                       os.Getenv("LETTERMINT_KEY"),
+			Key:                       key,
 			Log:                       slog.New(slog.NewTextHandler(t.Output(), nil)),
 			TransactionalEmailAddress: "nobody",
 		})
