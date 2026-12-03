@@ -78,26 +78,6 @@ func NewSender(opts NewSenderOptions) *Sender {
 // An empty ReplyTo in the options falls back to ReplyToEmailAddress in [NewSenderOptions], and with
 // neither of them the email goes out with no reply-to, so replies go to the from address.
 func (s *Sender) SendTransactional(ctx context.Context, opts email.SendOptions) error {
-	return s.send(ctx, opts)
-}
-
-// requestBody used in [Sender.send].
-// See https://postmarkapp.com/developer/user-guide/send-email-with-api
-type requestBody struct {
-	MessageStream string
-	From          internal.NameAndEmail
-	To            internal.NameAndEmail
-
-	// ReplyTo is the only field here an email can do without, and without the tag one that has no
-	// reply-to would go out carrying an empty address.
-	ReplyTo internal.NameAndEmail `json:",omitempty"`
-
-	Subject  string
-	TextBody string
-	HtmlBody string
-}
-
-func (s *Sender) send(ctx context.Context, opts email.SendOptions) error {
 	ctx, span := s.operationTracerStart(ctx, "postmark.send",
 		trace.WithAttributes(
 			attribute.String("email.type", "transactional"),
@@ -128,12 +108,28 @@ func (s *Sender) send(ctx context.Context, opts email.SendOptions) error {
 	return nil
 }
 
+// requestBody used in [Sender.sendRequest].
+// See https://postmarkapp.com/developer/user-guide/send-email-with-api
+type requestBody struct {
+	MessageStream string
+	From          internal.NameAndEmail
+	To            internal.NameAndEmail
+
+	// ReplyTo is the only field here an email can do without, and without the tag one that has no
+	// reply-to would go out carrying an empty address.
+	ReplyTo internal.NameAndEmail `json:",omitempty"`
+
+	Subject  string
+	TextBody string
+	HtmlBody string
+}
+
 type postmarkResponse struct {
 	ErrorCode int
 	Message   string
 }
 
-// send using the Postmark API.
+// sendRequest using the Postmark API.
 func (s *Sender) sendRequest(ctx context.Context, body requestBody) error {
 	ctx, span := s.operationTracerStart(ctx, "postmark.sendRequest",
 		trace.WithAttributes(
