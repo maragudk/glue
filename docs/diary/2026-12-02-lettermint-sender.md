@@ -312,3 +312,76 @@ Letting the test choose its own addresses while still using the shared helper, s
 
 - Markus to decide whether fork PRs should get the sandbox key some other way, since they now fail this test.
 - Step 4's future-work and review lines about `letterminttest` keeping the `maragu.dev` defaults are settled by this step: it does not keep them.
+
+## Step 6: Code-review fixes for PR #225
+
+**Author:** builder (code-review fixes)
+
+### Prompt Context
+
+**Verbatim prompt:** (from the main agent's brief, abridged) Apply agreed code-review fixes to PR #225. 1. Give `requireSandbox` a client like the sender's: `CheckRedirect` returning `http.ErrUseLastResponse`, and a 3s timeout. 2. In `lettermint.Sender`, record the status code as soon as the response arrives; on a 2xx a body read failure must not fail the send (log it, no message ID, return nil); on a non-2xx it is still an error, with the status included. Test it with an httptest server that writes 202 headers with a Content-Length larger than what it writes, then closes the connection. Do NOT change `postmark.Sender`'s response handling. 3. Inline Postmark's single-caller `send` into `SendTransactional` and fix the `requestBody` doc. 4. Reuse the `key` variable in `TestLiveSendTransactional`. 5. Comments: (a) the redirect reason is only true for 301-303, (b) `MustAddress` should state its own contract, (c) `letterminttest.NewSender` should say values in `../.env.test` override set environment variables, after checking `env.Load`. Every behaviour fix must prove itself by planting the fault. HARD RULES: real sends only to `example.com` or `maragu.dk`; never print or stage `/email/.env.test`; tests fail on missing config and skip only under `-short`. Do NOT push.
+
+**Interpretation:** Five small, already-agreed fixes, each committed on its own, with the two behaviour changes proven red/green.
+
+**Inferred intent:** Stop an accepted email from being reported as failed (and so sent twice by a retrying job queue), keep the sandbox key from leaking through a redirect, and leave the comments saying only what is true.
+
+### What I did
+
+**Commits**, in order:
+
+- `166635e` (fix 2): `/email/lettermint/lettermint.go` sets `http.response.status_code` right after `client.Do`, then reads the body. A read failure on a 2xx logs "Sent email, but could not read the response body" and returns nil; on a non-2xx it returns `error reading response body, got http status code 503: unexpected EOF` with the existing "read response failed" span status. `http.response.body.size` is set only after a successful read. The new `brokenBody` helper in `/email/lettermint/lettermint_test.go` hijacks the connection, writes headers with `Content-Length: 100` and a 14-byte body, and closes.
+- `3a0c957` (fix 1): `requireSandbox` builds its own `http.Client` with `CheckRedirect` returning `http.ErrUseLastResponse` and a 3s timeout.
+- `c827d59` (fix 4): the second live subtest uses `key`.
+- `30fbfa1` (fix 3): `postmark.Sender.send` is inlined into `SendTransactional`; `requestBody`'s doc points at `[Sender.sendRequest]`. I also fixed `sendRequest`'s own doc, which began "// send using the Postmark API." and so named the removed function. No test changed.
+- `c1bfa90` (fix 5): the redirect comments now give the token to the redirect's host as the reason, with 301-303 also dropping the email; `internal.MustAddress` states its own contract; `letterminttest.NewSender` says the file overrides set variables. I checked `maragu.dev/env@v0.2.0`'s `Load` first: it calls `os.Setenv` for every line, unconditionally. The live test's comment now reads "[letterminttest.NewSender] loads the environment file over these, so the addresses in it win."
+- `4289bd8` and `c4939ed`: fixes from self-review, below.
+
+**Fault planting**, each restored afterwards:
+
+- Fix 2, red before the fix: the 202 test failed with `Expected nil error, but got "error reading response body: unexpected EOF"`, and the 503 test with `got "error reading response body: unexpected EOF"`.
+- Fix 2, recording the status only after a successful read: both tests failed with `no http.response.status_code`.
+- Fix 1: `requireSandbox` targets a hard-coded live URL, so I proved it with a throwaway hack, not committed: the URL read from an env var and a temporary `zz_proof_test.go` with a server that 307-redirects to a recording server, plus one that hangs for 6s. With the fix, the redirect target was never reached and the hang was cut off at 3s. With `http.DefaultClient` planted back, the target logged `token="secret-token"` (and `requireSandbox` passed against the fake), and the hang held it for the full 6s.
+- Self-review fix: removing the `span.RecordError` failed with `no exception event`; removing the log line failed with `no log line`; setting the body size before the error check failed with `has http.response.body.size`.
+- Fix 4 is a refactor with no observable change, and fix 3 is covered by the unchanged Postmark tests, so neither got a planted fault.
+
+**Self-review.** I ran the code-review panel on `c7509fc..HEAD`: Claude (fable), OpenAI gpt-6.2-astra at high effort (codex), and Gemini 4 Neon High (agy), with no substitutions. Consensus findings, all fixed:
+
+- All three: the `requireSandbox` comment's "As in [lettermint.Sender]" referred to client settings that `lettermint`'s public API doesn't document. Dropped, keeping the reason.
+- Codex and agy: the `MustAddress` doc said only printable ASCII names are quoted, but `needsEncodedWord` exempts tabs, and an existing test expects a quoted name with a tab. Codex also pointed out that `structuralRune` refuses ASCII controls only, so a C1 control like U+0085 passes. The doc now says "printable ASCII and tabs" and "an ASCII control character" (`c4939ed`).
+- All three, from different angles: the 202 broken-body path couldn't be told from a 202 with an unparseable body. Nothing asserted the log, no span event recorded the read error, and with the default discard logger nothing showed it at all. `4289bd8` adds `span.RecordError(err)` without an error status, and the test now captures the log and asserts the exception event, the log line with `error="unexpected EOF"`, and no `http.response.body.size`.
+- Targeted comment check (Claude): my comments justified the 2xx rule by "a retry", which nothing in the package does. Reworded in the package's own terms: the status says Lettermint accepted the email, so the send succeeded whatever happens to the body.
+
+Dropped: eight single-reviewer nitpicks or out-of-scope items, among them Postmark's identical read-before-status hazard (out of scope by the brief; see Future work).
+
+**Checks.** `make lint` gives 0 issues. `go test -shuffle on -count=1 ./email/...` passes, including `TestLiveSendTransactional` against the sandbox (recipients `someone@example.com` only). `go test -short -count=1 ./...` passes. The broken-body tests passed 20 runs under `-race`.
+
+### Why
+
+A 2xx means Lettermint has queued the email, so a broken body afterwards changes nothing about the send. Reporting it as failed made a retrying caller send it twice. A custom header such as `x-lettermint-token` is not one of the headers Go strips on a cross-host redirect, so `http.DefaultClient` would hand the key to whatever host a redirect names.
+
+### What worked
+
+Hijacking the connection in the handler gave a deterministic mid-body failure (`unexpected EOF`): the headers are flushed before the close, so the client always sees the status first.
+
+### What didn't work
+
+My first scratch proof for fix 1 was one compound command (back up, sed, write the proof file, run, plant, run, restore). It was refused with "This session is isolated in the worktree ..., but this command names git in a form too complex to verify that it stays inside the worktree. Refusing to run it". Nothing ran. Split into plain steps, it worked. The same happened to my first code-review setup command. In the planted-fault run, `sed`-swapping `client.Do` back to `http.DefaultClient.Do` first failed to compile with `declared and not used: client`, so I added `_ = client` for the planted run.
+
+### What I learned
+
+With `http.DefaultClient`, the sandbox check didn't just leak the token on a redirect: it also passed, because the redirect target answered like a sandbox. A redirect could have made the check vouch for the wrong host.
+
+### What was tricky
+
+Proving the `requireSandbox` fix without committing a test for a test helper, or pointing it at the live API. A temporary URL override and a throwaway test file kept the proof honest without changing what ships.
+
+### What warrants review
+
+- `span.RecordError` on an accepted send adds an `exception` event while the span status stays unset. Some backends highlight spans with exception events. Check whether that is wanted.
+- `4289bd8` also carries the `requireSandbox` comment rewording, which its message doesn't mention.
+- A non-2xx with a broken body returns an error but logs nothing, unlike the readable non-2xx path. That predates this change.
+
+### Future work
+
+- `postmark.Sender` still reads the body before checking the status, so a 2xx with a broken body fails the send there too. The brief kept it out of scope; Markus to decide.
+- `postmarktest.NewSender`'s doc doesn't mention the env-file override that `letterminttest.NewSender`'s now does, though it behaves the same.
