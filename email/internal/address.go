@@ -47,10 +47,10 @@ func address(name string, email model.EmailAddress) (NameAndEmail, error) {
 
 // MustAddress returns a name and email combo ready for a from, to, or reply-to header. The address is
 // lowercased and trimmed of surrounding whitespace, and one that is empty by then gives an empty combo,
-// for a field to leave out. A printable ASCII display name becomes a quoted string, any other name an
-// RFC 2047 encoded-word, and an empty name is left out.
-// It panics on an address with an angle bracket, a comma, or a control character, any of which would
-// change the structure of the header, and on a display name without an address. The panic names
+// for a field to leave out. A display name of printable ASCII and tabs becomes a quoted string, any
+// other name an RFC 2047 encoded-word, and an empty name is left out.
+// It panics on an address with an angle bracket, a comma, or an ASCII control character, any of which
+// would change the structure of the header, and on a display name without an address. The panic names
 // option, so it says which address to fix.
 func MustAddress(option, name string, email model.EmailAddress) NameAndEmail {
 	mustHaveAddress(option, name, email)
