@@ -119,3 +119,48 @@ To validate: on an Apple Silicon Mac, `go test -count=1 -run XXX_none ./app/` mu
 
 ### Future work
 Step 1's note still stands: otel-config-go is archived, so glue should move to direct OpenTelemetry SDK setup at some point. Since glue only uses it for tracing, that would also drop `contrib/instrumentation/host`, gopsutil, and purego from glue's build entirely. Step 1 also says the go-m1cpu cgo code sat in "every glue binary"; strictly, it's every binary that imports `maragu.dev/glue/app`, the only package that imports otel-config-go.
+
+## Step 3: Get PR #227 to green and update it from main
+
+**Author:** main
+
+### Prompt Context
+
+**Verbatim prompt:** Markus says: go ahead and merge the PR once its checks pass, then clean up the worktree and branches as the git skill describes. (Followed by: "Option 1. You may merge the x/net PR too once its checks pass, then update #227 from main and merge it when green.")
+**Interpretation:** Merge #227 once CI is green. When govulncheck failed for a reason the PR didn't cause, fix that in a separate PR first, merge it, bring #227 up to date with main, and merge #227 when its checks pass.
+**Inferred intent:** Ship the crash fix with clean CI, and keep the unrelated security bump in its own PR.
+
+### What I did
+On #227, lint and test passed in CI, including the Postgres, S3, and live Lettermint tests that couldn't run locally. govulncheck failed:
+
+```
+Vulnerability #1: GO-2026-7051
+    Excessive CPU consumption in IDNA processing in net/http
+  Module: golang.org/x/net
+    Found in: golang.org/x/net@v0.60.0
+    Fixed in: golang.org/x/net@v0.64.0
+      #1: email/lettermint/lettermint.go:171:25: lettermint.Sender.sendRequest calls http.Client.Do, which eventually calls idna.Profile.ToASCII
+```
+
+This PR didn't cause it: the scheduled Security workflow on main had failed every day since at least 2026-12-13. Markus chose a separate PR, so #228 bumped `golang.org/x/net` to v0.64.0. Tidy also moved `golang.org/x/sync`, `golang.org/x/sys`, and `golang.org/x/text`. #228 passed all three checks and was merged. I then merged `origin/main` into this branch. In `/go.mod`, the `golang.org/x/net`, `golang.org/x/sys`, and `golang.org/x/text` lines conflicted, since both sides had changed that block.
+
+### Why
+The git skill merges only when every check passes. Fixing the vulnerability on main, rather than inside the crash fix, keeps each PR to one purpose.
+
+### What worked
+I resolved the conflict by hand, keeping main's three `golang.org/x` lines. After that, `go mod tidy -diff` was empty. `git diff origin/main -- go.mod` showed exactly the gopsutil bump and its indirect companions. `go list -deps ./... | grep -c m1cpu` printed 0, and `go test -count=1 -run XXX_none ./app/` passed.
+
+### What didn't work
+My first resolution used `git checkout --theirs go.mod`. That takes main's whole file, not just the conflicting hunk, so it silently reverted the gopsutil bump. The checks that followed caught it: `go list -deps ./... | grep -c m1cpu` printed `1`, and the `app` test printed `FAIL`. My command chained `go build ./... && go test ... | tail -1 && git commit`, though, so the pipeline's exit status came from `tail` and the broken merge got committed anyway. It was never pushed. I reset to the pre-merge commit `dfbd1e7`, redid the merge, and resolved the hunk by hand.
+
+### What I learned
+`git checkout --theirs <file>` resolves the whole file in main's favor, not just the conflicting hunk. On a go.mod where both sides made changes, it throws away the branch's side without a word.
+
+### What was tricky
+Running git in the second worktree was blocked for sub-agents of this session. So the x/net PR went to a builder in its own Rex tab, started in that worktree.
+
+### What warrants review
+After the merge, compare `/go.mod` with main: only the gopsutil bump and its indirect companions should differ. The `golang.org/x` versions should match main's.
+
+### Future work
+None beyond Step 2's. govulncheck still lists three vulnerabilities in imported packages that glue's code doesn't call, so they don't fail CI.
