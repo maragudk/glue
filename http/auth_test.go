@@ -757,7 +757,8 @@ func TestMiddlewareErrors(t *testing.T) {
 
 			is.Equal(t, http.StatusInternalServerError, rec.Code)
 
-			span := endedSpanNamed(t, sr, "GET /")
+			// otelhttp names the span after the method alone, since no router below sets a pattern
+			span := endedSpanNamed(t, sr, "GET")
 			is.Equal(t, codes.Error, span.Status().Code)
 
 			var message string
@@ -875,7 +876,7 @@ func TestMiddlewareTelemetryComposition(t *testing.T) {
 			})
 			h = test.middleware(&mockPermissionsGetter{permissions: []model.Permission{"read", "write"}})(h)
 			h = authenticate(h)
-			// The span name is the operation passed here, since there is no router below to match a route.
+			// otelhttp names the span after the method alone, since no router below sets a pattern
 			h = otelhttp.NewHandler(h, "GET /")
 
 			rec := httptest.NewRecorder()
@@ -884,7 +885,7 @@ func TestMiddlewareTelemetryComposition(t *testing.T) {
 			is.Equal(t, http.StatusOK, rec.Code)
 			is.True(t, called)
 
-			assertAttributes(t, endedSpanNamed(t, sr, "GET /").Attributes())
+			assertAttributes(t, endedSpanNamed(t, sr, "GET").Attributes())
 		})
 	}
 }

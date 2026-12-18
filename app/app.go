@@ -6,11 +6,17 @@ import (
 	"os"
 	"os/signal"
 	"runtime/debug"
+	"strings"
 	"syscall"
+	"time"
 
-	"github.com/honeycombio/otel-config-go/otelconfig"
+	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp"
+	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/sdk/resource"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	semconv "go.opentelemetry.io/otel/semconv/v1.45.0"
 	"golang.org/x/sync/errgroup"
 	"maragu.dev/env"
 	"maragu.dev/errors"
@@ -61,25 +67,23 @@ func Start(startCallback StartFunc) {
 	log.InfoContext(ctx, "Stopped app", "name", name)
 }
 
-func start(ctx context.Context, log *slog.Logger, name, version, buildTime string, startCallback StartFunc) error {
-	if err := raiseSpanAttributeCountLimit(); err != nil {
-		return err
-	}
-
-	otelShutdown, err := otelconfig.ConfigureOpenTelemetry(
-		otelconfig.WithServiceName(name), otelconfig.WithServiceVersion(version),
-		otelconfig.WithMetricsEnabled(false),
-		otelconfig.WithExporterProtocol(otelconfig.ProtocolHTTPProto), otelconfig.WithExporterEndpoint("https://api.honeycomb.io"),
-		otelconfig.WithResourceOption(resource.WithProcessRuntimeName()),
-		otelconfig.WithResourceOption(resource.WithProcessRuntimeVersion()),
-		// service.approx_build_time is the vcs.time build setting, which is the commit timestamp rather than
-		// the build timestamp: read it as "the code is at least this old", never as "this binary was built then".
-		otelconfig.WithResourceOption(resource.WithAttributes(attribute.String("service.approx_build_time", buildTime))),
-	)
+// start the app with tracing set up by [setupTracing], to which the exporter options are passed on.
+func start(ctx context.Context, log *slog.Logger, name, version, buildTime string, startCallback StartFunc, exporterOpts ...otlptracehttp.Option) error {
+	// Setting up tracing doesn't block, and [otlptracehttp.New] fails on a cancelled context,
+	// so a stop signal arriving early doesn't make it fail
+	shutdownTracing, err := setupTracing(context.WithoutCancel(ctx), name, version, buildTime, exporterOpts...)
 	if err != nil {
-		return errors.Wrap(err, "error configuring open telemetry")
+		return errors.Wrap(err, "error setting up tracing")
 	}
-	defer otelShutdown()
+	defer func() {
+		// The app context may be cancelled by now, so flushing remaining spans gets a context of its own
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
+
+		if err := shutdownTracing(ctx); err != nil {
+			log.ErrorContext(ctx, "Error shutting down tracing", "error", err)
+		}
+	}()
 
 	// An error group is used to start and wait for multiple goroutines that can each fail with an error.
 	eg, ctx := errgroup.WithContext(ctx)
@@ -95,28 +99,65 @@ func start(ctx context.Context, log *slog.Logger, name, version, buildTime strin
 	return eg.Wait()
 }
 
-// raiseSpanAttributeCountLimit above the SDK default of 128, which is a low ceiling for wide events:
-// a main span carries dozens of attributes before an application adds any of its own, so the default
-// acts as a design constraint rather than the runaway backstop it is meant to be. Attributes cost
-// nothing until they exist, and the backend accepts far more than this per event.
+// setupTracing with a tracer provider which samples every span and batches them to an OTLP/HTTP exporter,
+// and install it globally along with the W3C trace context propagator and an error handler which
+// discards errors. It returns a function which shuts down the tracer provider, flushing remaining spans.
 //
-// This goes through the environment rather than a span limits option because
-// [otelconfig.ConfigureOpenTelemetry] exposes none: it builds its tracer provider from its own
-// config, which has no field for limits, so there is nowhere to pass one. The environment variable
-// is the SDK's documented alternative, read when the provider is constructed.
-//
-// An operator who sets either key keeps their value. The SDK reads the span-specific key first and
-// falls back to the general one, and counts an empty value as unset, so both are checked that way here.
-func raiseSpanAttributeCountLimit() error {
-	if os.Getenv("OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT") != "" || os.Getenv("OTEL_ATTRIBUTE_COUNT_LIMIT") != "" {
-		return nil
+// Spans go to Honeycomb unless OTEL_EXPORTER_OTLP_ENDPOINT or OTEL_EXPORTER_OTLP_TRACES_ENDPOINT is set,
+// which the exporter reads itself, along with headers such as the Honeycomb API key from
+// OTEL_EXPORTER_OTLP_HEADERS. The exporter options are applied last, after everything set up here.
+func setupTracing(ctx context.Context, name, version, buildTime string, exporterOpts ...otlptracehttp.Option) (func(context.Context) error, error) {
+	res, err := resource.New(ctx,
+		resource.WithTelemetrySDK(),
+		resource.WithProcessRuntimeName(),
+		resource.WithProcessRuntimeVersion(),
+		resource.WithHost(),
+		resource.WithAttributes(
+			semconv.ServiceName(name),
+			semconv.ServiceVersion(version),
+			// service.approx_build_time is the vcs.time build setting, which is the commit timestamp rather than
+			// the build timestamp: read it as "the code is at least this old", never as "this binary was built then".
+			attribute.String("service.approx_build_time", buildTime),
+		),
+	)
+	if err != nil {
+		return nil, errors.Wrap(err, "error creating resource")
 	}
 
-	if err := os.Setenv("OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT", "512"); err != nil {
-		return errors.Wrap(err, "error setting span attribute count limit")
+	opts := []otlptracehttp.Option{otlptracehttp.WithCompression(otlptracehttp.GzipCompression)}
+	// A blank value counts as unset
+	if strings.TrimSpace(os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT")) == "" && strings.TrimSpace(os.Getenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT")) == "" {
+		opts = append(opts, otlptracehttp.WithEndpointURL("https://api.honeycomb.io/v1/traces"))
+	}
+	opts = append(opts, exporterOpts...)
+
+	exporter, err := otlptracehttp.New(ctx, opts...)
+	if err != nil {
+		return nil, errors.Wrap(err, "error creating trace exporter")
 	}
 
-	return nil
+	// The SDK default of 128 attributes per span is a low ceiling for wide events. Set after reading the
+	// environment, the 512 holds whatever the environment says, while the other limits keep the SDK's
+	// defaults and environment variables.
+	spanLimits := sdktrace.NewSpanLimits()
+	spanLimits.AttributeCountLimit = 512
+
+	tp := sdktrace.NewTracerProvider(
+		sdktrace.WithBatcher(exporter),
+		sdktrace.WithResource(res),
+		// Not parent-based, so a span is sampled even when the incoming trace context says it isn't
+		sdktrace.WithSampler(sdktrace.AlwaysSample()),
+		sdktrace.WithRawSpanLimits(spanLimits),
+	)
+
+	// Every error OpenTelemetry reports from here on, such as a failed export, is deliberately discarded
+	// instead of printed to stderr. The handler and propagator go in before the tracer provider, so
+	// nothing starts spans while the old ones are still in place.
+	otel.SetErrorHandler(otel.ErrorHandlerFunc(func(error) {}))
+	otel.SetTextMapPropagator(propagation.TraceContext{})
+	otel.SetTracerProvider(tp)
+
+	return tp.Shutdown, nil
 }
 
 // getVersionAndBuildTime from the VCS information stamped into the build info.

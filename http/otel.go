@@ -176,8 +176,8 @@ func OpenTelemetry(next http.Handler) http.Handler {
 		// The operation name is unused, since [spanName] decides the name from the request. The formatter
 		// is not optional though. [otelhttp.WithSpanNameFormatter] documents that it runs a second time
 		// after the middleware once something has set [http.Request.Pattern], which routers do, and with
-		// no formatter that run renames the span to the operation. A router either side of this middleware
-		// would otherwise leave every span named the empty string.
+		// no formatter that run renames the span by rules of its own, from that pattern rather than the
+		// route, and with "HTTP" in place of a method it doesn't recognize.
 		"",
 		otelhttp.WithSpanNameFormatter(func(_ string, r *http.Request) string {
 			return spanName(r)
