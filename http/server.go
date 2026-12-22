@@ -37,18 +37,18 @@ type NewServerOptions struct {
 	CSP      func(opts *httph.ContentSecurityPolicyOptions)
 	HTMLPage html.PageFunc
 
-	// HTTPLogoutInjector replaces the built-in logout route, for apps where signing out must do more than
-	// destroy the session. If nil, the server registers [Logout].
+	// HTTPLogoutInjector replaces the built-in logout route. If nil, the server registers [Logout].
 	//
-	// It is called once, when the server sets up its routes on start, and before HTTPRouterInjector. The
-	// [Router] it gets is a group inside the one for HTML routes, so handlers registered on it have the
-	// session loaded, the user authenticated, and permissions in the context if there is a PermissionsGetter.
-	// Middleware added to it applies to its own routes only.
+	// It is called when [Server.Start] sets up the routes, just before HTTPRouterInjector. The [Router] it
+	// gets is a group inside the one for HTML routes, so handlers registered on it run with the session
+	// loaded and, if a user is signed in, with the user ID in the context, as well as the permissions if
+	// PermissionsGetter is set. Middleware added to the group applies to its own routes only.
 	//
-	// The server registers no logout route of its own when this is set, so the function must register one,
-	// usually POST /logout. That handler is responsible for everything [Logout] otherwise does: destroying
-	// the session with [Router.SM], and redirecting afterwards. It is also called for requests without an
-	// authenticated user, where [GetUserIDFromContext] returns nil.
+	// The server registers no logout route of its own when this is set, so if the function doesn't register
+	// one, usually POST /logout, there is none. The replacement handler is responsible for destroying the
+	// session of a signed-in user, with [Router.SM], and for redirecting afterwards, including any support
+	// for the redirect query parameter that [Logout] has. Requests without a signed-in user reach the
+	// handler too, and [GetUserIDFromContext] returns nil for those.
 	HTTPLogoutInjector func(*Router)
 
 	HTTPRouterInjector func(*Router)

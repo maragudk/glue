@@ -195,14 +195,14 @@ func postLogout(s *Server, token string) *httptest.ResponseRecorder {
 	return rec
 }
 
-// sessionExists reports whether the server's session store still holds a signed-in session for the given token.
+// sessionExists reports whether the server's session store still holds a session for the given token.
 func sessionExists(t *testing.T, s *Server, token string) bool {
 	t.Helper()
 
-	ctx, err := s.r.SM.Load(t.Context(), token)
+	_, exists, err := s.r.SM.Store.Find(token)
 	is.NotError(t, err)
 
-	return s.r.SM.Exists(ctx, SessionUserIDKey)
+	return exists
 }
 
 // newSessionToken commits a session holding the given user ID to the server's session store, and returns
