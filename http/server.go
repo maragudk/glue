@@ -22,6 +22,7 @@ type Server struct {
 	baseURL            string
 	csp                func(opts *httph.ContentSecurityPolicyOptions)
 	htmlPage           html.PageFunc
+	httpLogoutInjector func(*Router)
 	httpRouterInjector func(*Router)
 	log                *slog.Logger
 	permissionsGetter  permissionsGetter
@@ -31,10 +32,25 @@ type Server struct {
 }
 
 type NewServerOptions struct {
-	Address            string
-	BaseURL            string
-	CSP                func(opts *httph.ContentSecurityPolicyOptions)
-	HTMLPage           html.PageFunc
+	Address  string
+	BaseURL  string
+	CSP      func(opts *httph.ContentSecurityPolicyOptions)
+	HTMLPage html.PageFunc
+
+	// HTTPLogoutInjector replaces the built-in logout route. If nil, the server registers [Logout].
+	//
+	// It is called when [Server.Start] sets up the routes, just before HTTPRouterInjector. The [Router] it
+	// gets is a group inside the one for HTML routes, so handlers registered on it run with the session
+	// loaded and, if a user is signed in, with the user ID in the context, as well as the permissions if
+	// PermissionsGetter is set. Middleware added to the group applies to its own routes only.
+	//
+	// The server registers no logout route of its own when this is set, so if the function doesn't register
+	// one, usually POST /logout, there is none. The replacement handler is responsible for destroying the
+	// session of a signed-in user, with [Router.SM], and for redirecting afterwards, including any support
+	// for the redirect query parameter that [Logout] has. Requests without a signed-in user reach the
+	// handler too, and [GetUserIDFromContext] returns nil for those.
+	HTTPLogoutInjector func(*Router)
+
 	HTTPRouterInjector func(*Router)
 	Log                *slog.Logger
 	PermissionsGetter  permissionsGetter
@@ -71,6 +87,7 @@ func NewServer(opts NewServerOptions) *Server {
 		baseURL:            opts.BaseURL,
 		csp:                opts.CSP,
 		htmlPage:           opts.HTMLPage,
+		httpLogoutInjector: opts.HTTPLogoutInjector,
 		httpRouterInjector: opts.HTTPRouterInjector,
 		log:                opts.Log,
 		permissionsGetter:  opts.PermissionsGetter,
