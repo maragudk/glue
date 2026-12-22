@@ -43,7 +43,12 @@ func (s *Server) setupRoutes() {
 		// in this group's middleware, so routing elsewhere is unaffected.
 		r.NotFound(NotFound(s.htmlPage))
 
-		Logout(r, s.log, s.r.SM, s.htmlPage)
+		if s.httpLogoutInjector != nil {
+			// In a group of its own, so middleware the injector adds stays off the routes below.
+			r.Group(s.httpLogoutInjector)
+		} else {
+			Logout(r, s.log, s.r.SM, s.htmlPage)
+		}
 
 		r.Group(func(r *Router) {
 			if s.httpRouterInjector != nil {

@@ -22,6 +22,7 @@ type Server struct {
 	baseURL            string
 	csp                func(opts *httph.ContentSecurityPolicyOptions)
 	htmlPage           html.PageFunc
+	httpLogoutInjector func(*Router)
 	httpRouterInjector func(*Router)
 	log                *slog.Logger
 	permissionsGetter  permissionsGetter
@@ -31,10 +32,25 @@ type Server struct {
 }
 
 type NewServerOptions struct {
-	Address            string
-	BaseURL            string
-	CSP                func(opts *httph.ContentSecurityPolicyOptions)
-	HTMLPage           html.PageFunc
+	Address  string
+	BaseURL  string
+	CSP      func(opts *httph.ContentSecurityPolicyOptions)
+	HTMLPage html.PageFunc
+
+	// HTTPLogoutInjector replaces the built-in logout route, for apps where signing out must do more than
+	// destroy the session. If nil, the server registers [Logout].
+	//
+	// It is called once, when the server sets up its routes on start, and before HTTPRouterInjector. The
+	// [Router] it gets is a group inside the one for HTML routes, so handlers registered on it have the
+	// session loaded, the user authenticated, and permissions in the context if there is a PermissionsGetter.
+	// Middleware added to it applies to its own routes only.
+	//
+	// The server registers no logout route of its own when this is set, so the function must register one,
+	// usually POST /logout. That handler is responsible for everything [Logout] otherwise does: destroying
+	// the session with [Router.SM], and redirecting afterwards. It is also called for requests without an
+	// authenticated user, where [GetUserIDFromContext] returns nil.
+	HTTPLogoutInjector func(*Router)
+
 	HTTPRouterInjector func(*Router)
 	Log                *slog.Logger
 	PermissionsGetter  permissionsGetter
@@ -71,6 +87,7 @@ func NewServer(opts NewServerOptions) *Server {
 		baseURL:            opts.BaseURL,
 		csp:                opts.CSP,
 		htmlPage:           opts.HTMLPage,
+		httpLogoutInjector: opts.HTTPLogoutInjector,
 		httpRouterInjector: opts.HTTPRouterInjector,
 		log:                opts.Log,
 		permissionsGetter:  opts.PermissionsGetter,
